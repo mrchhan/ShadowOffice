@@ -7,7 +7,7 @@ a = Analysis(
     pathex=[str(ROOT)],
     datas=[(str(ROOT / "assets"), "assets")] + __import__("PyInstaller.utils.hooks", fromlist=["x"]).collect_data_files("spellchecker"),
     hiddenimports=["docx", "openpyxl", "et_xmlfile", "pptx", "spellchecker", "striprtf", "fitz"],
-    excludes=["tkinter", "matplotlib", "IPython", "pytest", "PIL", "PySide6.QtWebEngineCore", "PySide6.QtWebEngineWidgets",
+    excludes=["tkinter", "matplotlib", "IPython", "pytest", "PySide6.QtWebEngineCore", "PySide6.QtWebEngineWidgets",
               "PySide6.Qt3DCore", "PySide6.QtQuick", "PySide6.QtQml", "PySide6.QtMultimedia"],
     noarchive=False,
 )
