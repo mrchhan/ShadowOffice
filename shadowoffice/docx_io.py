@@ -19,6 +19,8 @@ from PySide6.QtCore import QBuffer, QByteArray, QIODevice, Qt
 from PySide6.QtGui import (QColor, QFont, QImage, QTextBlockFormat, QTextCharFormat, QTextCursor, QTextDocument, QTextFormat,
                            QTextImageFormat, QTextLength, QTextListFormat)
 
+from . import review
+from .docstyles import EXTRA, PROP_STYLE
 from .printing import PageSetup
 
 HEADING_PT = {1: 22, 2: 17, 3: 14, 4: 12, 5: 11, 6: 10}
@@ -32,6 +34,24 @@ PROPORTIONAL = 1                       # QTextBlockFormat.ProportionalHeight
 
 
 # ----------------------------------------------------------------------------------------------- export
+_state: dict = {"comment_runs": {}, "rev_id": 0}
+
+
+def _rev_wrap(par, run, kind: str, author: str, when: str) -> None:
+    """Wrap an already added run in <w:ins> / <w:del> (a real Word tracked change)."""
+    _state["rev_id"] += 1
+    el = OxmlElement("w:ins" if kind == "ins" else "w:del")
+    el.set(qn("w:id"), str(_state["rev_id"]))
+    el.set(qn("w:author"), author or "Author")
+    el.set(qn("w:date"), (when or "2026-01-01T00:00:00") + ("Z" if when and not when.endswith("Z") else ""))
+    if kind == "del":
+        for t in run._r.findall(qn("w:t")):
+            t.tag = qn("w:delText")
+            t.set("{http://www.w3.org/XML/1998/namespace}space", "preserve")
+    el.append(run._r)
+    par._p.append(el)
+
+
 def _image_bytes(doc: QTextDocument, name: str) -> bytes | None:
     res = doc.resource(QTextDocument.ImageResource, name)
     img = QImage()
@@ -100,7 +120,15 @@ def _write_runs(par, block, doc: QTextDocument) -> None:
         txt = frag.text().replace(" ", "\n").replace(" ", " ")
         if not txt:
             continue
-        if cf.isAnchor() and cf.anchorHref():
+        info = review.rev_info(cf)
+        if info:
+            kind, author, when = info[0], info[1], info[2]
+            cf = review.original_format(cf)
+        cid = cf.property(review.PROP_CMT)
+        if cid and isinstance(cid, str):
+            cf = QTextCharFormat(cf)
+            cf.clearBackground()
+        if cf.isAnchor() and cf.anchorHref() and not cf.anchorHref().startswith("#") and not info:
             rid = par.part.relate_to(cf.anchorHref(), RT.HYPERLINK, is_external=True)
             h = OxmlElement("w:hyperlink")
             h.set(qn("r:id"), rid)
@@ -113,6 +141,10 @@ def _write_runs(par, block, doc: QTextDocument) -> None:
             continue
         run = par.add_run(txt)
         _style_run(run, cf)
+        if cid and isinstance(cid, str):
+            _state["comment_runs"].setdefault(cid, []).append(run)
+        if info:
+            _rev_wrap(par, run, kind, author, when)
 
 
 def _write_block(d: Document, block, doc: QTextDocument, container=None) -> None:
@@ -124,7 +156,10 @@ def _write_block(d: Document, block, doc: QTextDocument, container=None) -> None
                                                           QTextListFormat.ListUpperAlpha) else "List Bullet"
     lvl = bf.headingLevel()
     target = container if container is not None else d
-    if lvl:
+    named = bf.property(PROP_STYLE)
+    if isinstance(named, str) and named in EXTRA and container is None:
+        par = target.add_paragraph(style=named)
+    elif lvl:
         par = target.add_paragraph(style=f"Heading {min(lvl, 6)}") if container is None else target.add_paragraph()
     elif style:
         par = target.add_paragraph(style=style)
@@ -200,7 +235,8 @@ def _apply_setup(d: Document, ps: PageSetup) -> None:
         _field(par, "NUMPAGES")
 
 
-def save_docx(doc: QTextDocument, path: str | Path, ps: PageSetup | None = None) -> None:
+def save_docx(doc: QTextDocument, path: str | Path, ps: PageSetup | None = None, comments: dict | None = None) -> None:
+    _state["comment_runs"], _state["rev_id"] = {}, 0
     d = Document()
     st = d.styles["Normal"]
     st.font.name, st.font.size = DEFAULT_FONT, Pt(DEFAULT_PT)
@@ -224,6 +260,14 @@ def save_docx(doc: QTextDocument, path: str | Path, ps: PageSetup | None = None)
             if blk.isValid():
                 _write_block(d, blk, doc)
     walk(doc.rootFrame())
+    for cid, runs in _state["comment_runs"].items():
+        info = (comments or {}).get(cid)
+        if info and hasattr(d, "add_comment"):
+            try:
+                d.add_comment(runs=[runs[0], runs[-1]], text=info.get("text", ""), author=info.get("author", "Author"),
+                              initials="".join(w[0] for w in info.get("author", "A").split()[:2]).upper() or "A")
+            except Exception:
+                pass                                                       # a comment that cannot be written must not lose the document
     _apply_setup(d, ps or PageSetup())
     d.save(str(path))
 
@@ -240,12 +284,18 @@ def _fmt_for_run(run, par_style: str, link: str = "") -> QTextCharFormat:
             lv = 1
         size = size or HEADING_PT.get(lv, 12)
         f.setBold(True)
+    if par_style in EXTRA and not size:
+        from .docstyles import default_defs
+        d = default_defs()[par_style]
+        size = d["size"]
+        f.setBold(d["bold"])
+        f.setItalic(d["italic"])
     f.setPointSizeF(size or DEFAULT_PT)
     if run.bold:
         f.setBold(True)
     if run.bold is False:
         f.setBold(False)
-    f.setItalic(bool(run.italic))
+    f.setItalic(bool(run.italic) or f.italic())
     f.setUnderline(bool(run.underline))
     f.setStrikeOut(bool(run.font.strike))
     cf.setFont(f)
@@ -293,13 +343,34 @@ def _insert_run(cur: QTextCursor, run, par, doc: QTextDocument, counter: list[in
 
 
 def _insert_runs(cur: QTextCursor, par, doc: QTextDocument, counter: list[int]) -> None:
+    from docx.text.hyperlink import Hyperlink
+    from docx.text.run import Run
     style = par.style.name if par.style is not None else ""
-    for item in par.iter_inner_content():
-        if hasattr(item, "url"):                                      # a hyperlink holding runs
-            for run in item.runs:
-                _insert_run(cur, run, par, doc, counter, style, item.url or "")
-        else:
-            _insert_run(cur, item, par, doc, counter, style)
+    W = "{http://schemas.openxmlformats.org/wordprocessingml/2006/main}"
+    for el in par._p.iterchildren():
+        tag = el.tag.rsplit("}", 1)[-1]
+        if tag == "r":
+            _insert_run(cur, Run(el, par), par, doc, counter, style)
+        elif tag == "hyperlink":
+            h = Hyperlink(el, par)
+            for run in h.runs:
+                _insert_run(cur, run, par, doc, counter, style, h.url or "")
+        elif tag in ("ins", "del"):                                   # tracked changes made in Word
+            author, when = el.get(W + "author", "Author"), (el.get(W + "date") or "").rstrip("Z")
+            for r in el.iterchildren(W + "r"):
+                run = Run(r, par)
+                start = cur.position()
+                if tag == "del":
+                    text = "".join(t.text or "" for t in r.iter(W + "delText"))
+                    if not text:
+                        continue
+                    cur.insertText(text, review.mark_format(_fmt_for_run(run, style), "del", author, when))
+                else:
+                    _insert_run(cur, run, par, doc, counter, style)
+                    c = QTextCursor(doc)
+                    c.setPosition(start)
+                    c.setPosition(cur.position(), QTextCursor.KeepAnchor)
+                    c.setCharFormat(review.mark_format(c.charFormat(), "ins", author, when))
 
 
 def _block_fmt(par) -> tuple[QTextBlockFormat, str]:
@@ -310,6 +381,8 @@ def _block_fmt(par) -> tuple[QTextBlockFormat, str]:
             bf.setHeadingLevel(int(style.split()[-1]))
         except ValueError:
             pass
+    elif style in EXTRA:
+        bf.setProperty(PROP_STYLE, style)
     al = par.alignment
     if al in DOCX_TO_ALIGN:
         bf.setAlignment(DOCX_TO_ALIGN[al])
@@ -340,7 +413,7 @@ def _header_footer(sec) -> tuple[str, str, bool]:
     return head, foot, numbered
 
 
-def load_docx(doc: QTextDocument, path: str | Path) -> PageSetup:
+def load_docx(doc: QTextDocument, path: str | Path, comments_out: dict | None = None) -> PageSetup:
     from docx.table import Table
     from docx.text.paragraph import Paragraph
     src = Document(str(path))
@@ -415,4 +488,32 @@ def load_docx(doc: QTextDocument, path: str | Path) -> PageSetup:
                 cur.movePosition(QTextCursor.End)
     if doc.isEmpty():
         doc.setPlainText("")
+    if comments_out is not None:
+        _load_comments(src, doc, comments_out)
     return ps
+
+
+def _load_comments(src, doc: QTextDocument, out: dict) -> None:
+    """Word comments -> comment ids on the text they were attached to."""
+    W = "{http://schemas.openxmlformats.org/wordprocessingml/2006/main}"
+    try:
+        items = list(src.comments)
+    except Exception:
+        return
+    for c in items:
+        try:
+            cid = str(c.comment_id)
+            start = src.element.body.xpath(f"//w:commentRangeStart[@w:id='{cid}']")
+            anchored = ""
+            if start:
+                node = start[0].getnext()
+                while node is not None and not (node.tag == W + "commentRangeEnd" and node.get(W + "id") == cid):
+                    anchored += "".join(t.text or "" for t in node.iter(W + "t"))
+                    node = node.getnext()
+            out[cid] = {"author": c.author or "Author", "text": c.text or "", "date": str(c.timestamp or "")}
+            if anchored:
+                hit = doc.find(anchored)
+                if not hit.isNull():
+                    review.apply_comment(doc, hit.selectionStart(), hit.selectionEnd(), cid)
+        except Exception:
+            continue

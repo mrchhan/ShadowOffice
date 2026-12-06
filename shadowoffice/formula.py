@@ -304,6 +304,29 @@ def _flat(ctx, v) -> list:
     return [v]
 
 
+def _pmt(rate: float, nper: float, pv: float, fv: float = 0.0, when: int = 0) -> float:
+    if nper == 0:
+        raise ZeroDivisionError
+    if rate == 0:
+        return -(pv + fv) / nper
+    g = (1 + rate) ** nper
+    return -(rate * (pv * g + fv)) / ((1 + rate * when) * (g - 1))
+
+
+def _fv(rate: float, nper: float, pmt: float, pv: float = 0.0, when: int = 0) -> float:
+    if rate == 0:
+        return -(pv + pmt * nper)
+    g = (1 + rate) ** nper
+    return -(pv * g + pmt * (1 + rate * when) * (g - 1) / rate)
+
+
+def _pv(rate: float, nper: float, pmt: float, fv: float = 0.0, when: int = 0) -> float:
+    if rate == 0:
+        return -(fv + pmt * nper)
+    g = (1 + rate) ** nper
+    return -(fv + pmt * (1 + rate * when) * (g - 1) / rate) / g
+
+
 def _numbers(ctx, args) -> list[float]:
     out = []
     for a in args:
@@ -720,6 +743,11 @@ FUNCS: dict[str, Callable] = {
     "CEILING": lambda ctx, a: _ceil(_n(ctx, a), _n(ctx, a, 1) if len(a) > 1 else 1),
     "FLOOR": lambda ctx, a: _floor(_n(ctx, a), _n(ctx, a, 1) if len(a) > 1 else 1),
     "PI": lambda ctx, a: math.pi,
+    # finance
+    "PMT": lambda ctx, a: _pmt(_n(ctx, a), _n(ctx, a, 1), _n(ctx, a, 2), _n(ctx, a, 3) if len(a) > 3 else 0.0, int(_n(ctx, a, 4)) if len(a) > 4 else 0),
+    "FV": lambda ctx, a: _fv(_n(ctx, a), _n(ctx, a, 1), _n(ctx, a, 2), _n(ctx, a, 3) if len(a) > 3 else 0.0, int(_n(ctx, a, 4)) if len(a) > 4 else 0),
+    "PV": lambda ctx, a: _pv(_n(ctx, a), _n(ctx, a, 1), _n(ctx, a, 2), _n(ctx, a, 3) if len(a) > 3 else 0.0, int(_n(ctx, a, 4)) if len(a) > 4 else 0),
+    "NPV": lambda ctx, a: sum(v / (1 + _n(ctx, a)) ** (i + 1) for i, v in enumerate(_numbers(ctx, a[1:]))),
     # conditional aggregates
     "SUMIF": _sumif, "SUMIFS": _sumifs, "COUNTIF": lambda ctx, a: float(sum(1 for _ in _rows_matching(ctx, [(_rng(a[0](ctx)), a[1](ctx))]))),
     "COUNTIFS": _countifs, "AVERAGEIF": _averageif,

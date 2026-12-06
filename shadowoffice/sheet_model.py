@@ -33,6 +33,7 @@ class Fmt:
     wrap: bool = False
     border: str = ""         # any of "t", "b", "l", "r"
     decimals: int = -1       # -1 = by number format
+    cur: str = ""            # currency symbol; empty = $
 
 
 @dataclass(frozen=True)
@@ -72,7 +73,7 @@ class CondRule:
         return False
 
 
-def format_value(v: Any, numfmt: str = "", decimals: int = -1) -> str:
+def format_value(v: Any, numfmt: str = "", decimals: int = -1, cur: str = "") -> str:
     if v is None:
         return ""
     if isinstance(v, ErrorValue):
@@ -93,7 +94,7 @@ def format_value(v: Any, numfmt: str = "", decimals: int = -1) -> str:
         if numfmt == "integer":
             return f"{round(v):,}"
         if numfmt == "currency":
-            return f"{'-' if v < 0 else ''}${abs(v):,.{2 if dec < 0 else dec}f}"
+            return f"{'-' if v < 0 else ''}{cur or '$'}{abs(v):,.{2 if dec < 0 else dec}f}"
         if numfmt == "percent":
             return f"{v * 100:.{2 if dec < 0 else dec}f}%"
         if numfmt == "date":
@@ -134,16 +135,18 @@ class Book(QObject):
         return next((m for m in self.models if m.name.lower() == name.lower()), None)
 
     def capture(self):
-        return [(m, m.sheet.cells.copy(), dict(m.formats), dict(m.col_widths), list(m.cond), list(m.merges)) for m in self.models]
+        return [(m, m.sheet.cells.copy(), dict(m.formats), dict(m.col_widths), list(m.cond), list(m.merges), list(m.charts), m.extra()) for m in self.models]
 
     def restore(self, state) -> None:
-        for m, cells, fm, cw, cond, mg in state:
+        for m, cells, fm, cw, cond, mg, ch, ex in state:
             m.beginResetModel()
             m.sheet.cells = cells.copy()
             m.formats = dict(fm)
             m.col_widths = dict(cw)
             m.cond = list(cond)
             m.merges = list(mg)
+            m.charts = list(ch)
+            m.set_extra(ex)
             m.endResetModel()
             m.sheet.invalidate()
             m.structure_changed.emit()
@@ -159,6 +162,9 @@ class Book(QObject):
                     import re
                     m.sheet.cells[k] = re.sub(rf"(?<![A-Za-z0-9_.]){re.escape(old)}!", f"{new}!", raw) if " " not in new else \
                         re.sub(rf"(?<![A-Za-z0-9_.']){re.escape(old)}!", f"'{new}'!", raw)
+        from dataclasses import replace as _rep
+        for m in self.models:
+            m.charts = [_rep(c, sheet=new) if c.sheet.lower() == old.lower() else c for c in m.charts]
         self.engine[new] = self.engine.pop(old)
         model.name = new
         model.sheet.name = new
@@ -227,10 +233,77 @@ class SheetModel(QAbstractTableModel):
         self.col_widths: dict[int, int] = {}
         self.cond: list[CondRule] = []
         self.merges: list[tuple[int, int, int, int]] = []
+        self.charts: list = []                       # ChartSpec objects shown on this sheet
+        self.freeze: tuple[int, int] = (0, 0)        # frozen rows, frozen columns
+        self.validations: list = []
+        self.filter_range: tuple[int, int, int, int] | None = None
+        self.filters: dict[int, frozenset] = {}      # column -> allowed display texts
+        self.pivots: list = []                       # PivotSpec objects whose result lives on this sheet
+        self.validation_failed = None                # optional callable(message) set by the widget
 
     @property
     def undo(self) -> QUndoStack:
         return self.book.undo
+
+    def extra(self) -> dict:
+        return {"freeze": self.freeze, "validations": list(self.validations), "filter_range": self.filter_range,
+                "filters": dict(self.filters), "pivots": list(self.pivots)}
+
+    def set_extra(self, ex: dict) -> None:
+        self.freeze, self.validations = ex["freeze"], list(ex["validations"])
+        self.filter_range, self.filters, self.pivots = ex["filter_range"], dict(ex["filters"]), list(ex["pivots"])
+
+    # -- validation / filters -------------------------------------------------------------------------------------
+    def validation_at(self, r: int, c: int):
+        for v in reversed(self.validations):
+            if v.covers(r, c):
+                return v
+        return None
+
+    def hidden_rows(self) -> set[int]:
+        if not self.filter_range or not self.filters:
+            return set()
+        r1, _, r2, _ = self.filter_range
+        out = set()
+        for r in range(r1 + 1, r2 + 1):
+            for col, allowed in self.filters.items():
+                if str(self.data(self.index(r, col), Qt.DisplayRole) or "") not in allowed:
+                    out.add(r)
+                    break
+        return out
+
+    def filter_values(self, col: int) -> list[str]:
+        if not self.filter_range:
+            return []
+        r1, _, r2, _ = self.filter_range
+        seen = []
+        for r in range(r1 + 1, r2 + 1):
+            t = str(self.data(self.index(r, col), Qt.DisplayRole) or "")
+            if t not in seen:
+                seen.append(t)
+        return sorted(seen, key=lambda t: (t == "", t.lower()))
+
+    def set_filter(self, rng: tuple[int, int, int, int] | None, filters: dict[int, frozenset]) -> None:
+        def op():
+            self.filter_range, self.filters = rng, dict(filters)
+        self._structural("Filter", op)
+
+    def add_validation(self, v) -> None:
+        self._structural("Data validation", lambda: self.validations.append(v))
+
+    def clear_validation(self, bounds=None) -> None:
+        def op():
+            if bounds is None:
+                self.validations.clear()
+            else:
+                r1, c1, r2, c2 = bounds
+                self.validations = [v for v in self.validations if not (v.r1 >= r1 and v.r2 <= r2 and v.c1 >= c1 and v.c2 <= c2)]
+        self._structural("Clear validation", op)
+
+    def set_freeze(self, rows: int, cols: int) -> None:
+        def op():
+            self.freeze = (rows, cols)
+        self._structural("Freeze panes", op)
 
     # -- model API --------------------------------------------------------------------------------------------
     def rowCount(self, parent=QModelIndex()) -> int:                  # noqa: N802
@@ -269,7 +342,7 @@ class SheetModel(QAbstractTableModel):
             if raw is None:
                 return None
             f = self.fmt(r, c)
-            return format_value(self.sheet.display_value(r, c), f.numfmt, f.decimals)
+            return format_value(self.sheet.display_value(r, c), f.numfmt, f.decimals, f.cur)
         if role == Qt.EditRole:
             return self.sheet.raw_text(r, c)
         f = self.fmt(r, c)
@@ -307,7 +380,13 @@ class SheetModel(QAbstractTableModel):
     def setData(self, index, value, role=Qt.EditRole):
         if role != Qt.EditRole:
             return False
-        self.set_cells({(index.row(), index.column()): self._coerce(value)}, "Edit cell")
+        val = self._coerce(value)
+        v = self.validation_at(index.row(), index.column()) if self.validations else None
+        if v is not None and not v.ok(val):
+            if self.validation_failed:
+                self.validation_failed(v.error_text())
+            return False
+        self.set_cells({(index.row(), index.column()): val}, "Edit cell")
         return True
 
     @staticmethod
@@ -369,6 +448,7 @@ class SheetModel(QAbstractTableModel):
         self.col_widths.clear()
         self.cond.clear()
         self.merges.clear()
+        self.charts.clear()
         self.endResetModel()
 
     # -- structure: insert / delete / merge / conditional formats ---------------------------------------------
@@ -383,6 +463,9 @@ class SheetModel(QAbstractTableModel):
         self.sheet.invalidate()
         self.undo.push(_Snapshot(self.book, before, after, label))
 
+    def set_charts(self, charts: list, label: str = "Charts") -> None:
+        self._structural(label, lambda: setattr(self, "charts", list(charts)))
+
     def insert_rows(self, index: int, count: int = 1) -> None:
         self._structural("Insert rows", lambda: self._shift(0, index, count))
 
@@ -395,8 +478,29 @@ class SheetModel(QAbstractTableModel):
     def delete_cols(self, index: int, count: int = 1) -> None:
         self._structural("Delete columns", lambda: self._shift(1, index, -count))
 
+    def _shift_charts(self, axis: int, index: int, count: int) -> None:
+        from dataclasses import replace as _rep
+        n = -count
+        for m in self.book.models:
+            out = []
+            for ch in m.charts:
+                if ch.sheet.lower() != self.name.lower():
+                    out.append(ch)
+                    continue
+                a, b = (ch.r1, ch.r2) if axis == 0 else (ch.c1, ch.c2)
+                if count > 0:
+                    a, b = (a + count if a >= index else a), (b + count if b >= index else b)
+                else:
+                    a = index if index <= a < index + n else (a - n if a >= index + n else a)
+                    b = index - 1 if index <= b < index + n else (b - n if b >= index + n else b)
+                if b < a:
+                    continue
+                out.append(_rep(ch, r1=a, r2=b) if axis == 0 else _rep(ch, c1=a, c2=b))
+            m.charts = out
+
     def _shift(self, axis: int, index: int, count: int) -> None:
         n = -count
+        self._shift_charts(axis, index, count)
         self.sheet.shift_axis(axis, index, count)
 
         def mv(v: int):
@@ -442,6 +546,41 @@ class SheetModel(QAbstractTableModel):
                 nhi = hi if hi < index else (index - 1 if hi < index + n else hi - n)
             cond.append(replace(rule, r1=nlo, r2=nhi) if axis == 0 else replace(rule, c1=nlo, c2=nhi))
         self.cond = cond
+        self.validations = [x for x in (self._shift_box(v, axis, index, count) for v in self.validations) if x is not None]
+        if self.filter_range:
+            fr = self._shift_box(self.filter_range, axis, index, count)
+            if fr is None:
+                self.filter_range, self.filters = None, {}
+            elif axis == 1:
+                self.filter_range = fr
+                self.filters = {mv(c): a for c, a in self.filters.items() if mv(c) is not None}
+            else:
+                self.filter_range = fr
+        fz = list(self.freeze)
+        if axis == 0 and count > 0 and index < fz[0]:
+            fz[0] += count
+        elif axis == 1 and count > 0 and index < fz[1]:
+            fz[1] += count
+        self.freeze = tuple(fz)
+
+    @staticmethod
+    def _shift_box(box, axis: int, index: int, count: int):
+        """Move a (r1,c1,r2,c2) tuple or an object with those fields after an insert / delete; None if it vanished."""
+        is_t = isinstance(box, tuple)
+        r1, c1, r2, c2 = box if is_t else (box.r1, box.c1, box.r2, box.c2)
+        lo, hi = (r1, r2) if axis == 0 else (c1, c2)
+        n = -count
+        if count > 0:
+            lo, hi = (lo + count if lo >= index else lo), (hi + count if hi >= index else hi)
+        else:
+            if lo >= index and hi < index + n:
+                return None
+            lo = lo if lo < index else (index if lo < index + n else lo - n)
+            hi = hi if hi < index else (index - 1 if hi < index + n else hi - n)
+        nb = (lo, c1, hi, c2) if axis == 0 else (r1, lo, r2, hi)
+        if is_t:
+            return nb
+        return replace(box, r1=nb[0], c1=nb[1], r2=nb[2], c2=nb[3])
 
     def merge(self, bounds: tuple[int, int, int, int], on: bool = True) -> None:
         r1, c1, r2, c2 = bounds

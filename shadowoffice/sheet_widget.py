@@ -12,8 +12,11 @@ from PySide6.QtWidgets import (QAbstractItemView, QCheckBox, QColorDialog, QComb
                                QStyleOptionViewItem, QStyledItemDelegate, QTabBar, QTableView, QToolBar, QToolButton,
                                QVBoxLayout, QWidget)
 
-from . import printing, xlsx_io
-from .chart import ChartDialog, chart_data
+from . import embed, printing, xlsx_io
+from .freeze import FreezePanes
+from .sheet_features import CURRENCIES, compute_pivot, split_text, unique_rows
+from . import sheet_tools
+from .chart import ChartDialog, ChartFrame, ChartSpec, chart_data
 from .formula import cell_name, parse_ref, shift_formula
 from .sheet_model import COND_COLORS, COND_OPS, NUMFMTS, Book, CondRule, Fmt, SheetModel
 
@@ -22,7 +25,43 @@ FONT_SIZES = ["Default", "8", "9", "10", "11", "12", "14", "16", "18", "20", "24
 
 
 class CellDelegate(QStyledItemDelegate):
-    """Draws cell borders and wraps text in cells that have 'wrap' on."""
+    """Draws cell borders, wraps text, drop-down lists (data validation) and filter arrows."""
+    owner = None                                                      # the SheetWidget, for the filter menu
+
+    def createEditor(self, parent, option, index):                    # noqa: N802
+        m = index.model()
+        v = m.validation_at(index.row(), index.column()) if m.validations else None
+        if v is not None and v.kind == "list":
+            box = QComboBox(parent)
+            box.addItem("")
+            box.addItems(list(v.items))
+            box.activated.connect(lambda *_: (self.commitData.emit(box), self.closeEditor.emit(box)))
+            return box
+        return super().createEditor(parent, option, index)
+
+    def setEditorData(self, editor, index):                           # noqa: N802
+        if isinstance(editor, QComboBox):
+            editor.setCurrentText(str(index.data(Qt.EditRole) or ""))
+        else:
+            super().setEditorData(editor, index)
+
+    def setModelData(self, editor, model, index):                     # noqa: N802
+        if isinstance(editor, QComboBox):
+            model.setData(index, editor.currentText())
+        else:
+            super().setModelData(editor, model, index)
+
+    def _filter_header(self, index) -> bool:
+        m = index.model()
+        fr = m.filter_range
+        return bool(fr) and index.row() == fr[0] and fr[1] <= index.column() <= fr[3]
+
+    def editorEvent(self, event, model, option, index):               # noqa: N802
+        if event.type() == event.Type.MouseButtonPress and self._filter_header(index) and self.owner is not None:
+            if event.position().x() > option.rect.right() - 20:
+                self.owner.filter_column(index.column())
+                return True
+        return super().editorEvent(event, model, option, index)
 
     def initStyleOption(self, option, index):                         # noqa: N802
         super().initStyleOption(option, index)
@@ -32,6 +71,19 @@ class CellDelegate(QStyledItemDelegate):
 
     def paint(self, painter, option, index):
         super().paint(painter, option, index)
+        m = index.model()
+        mark = None
+        if self._filter_header(index):
+            mark = "▼" if index.column() in m.filters else "▾"
+        elif m.validations:
+            v = m.validation_at(index.row(), index.column())
+            if v is not None and v.kind == "list":
+                mark = "▾"
+        if mark:
+            painter.save()
+            painter.setPen(QColor("#3a6ea5" if mark == "▼" else "#8896ab"))
+            painter.drawText(option.rect.adjusted(0, 0, -4, 0), Qt.AlignRight | Qt.AlignVCenter, mark)
+            painter.restore()
         b = index.model().fmt(index.row(), index.column()).border
         if b:
             painter.save()
@@ -142,7 +194,10 @@ class SheetWidget(QWidget):
         self._find_dialog: FindDialog | None = None
         first = self.book.add_sheet("Sheet1")
         self.view = QTableView()
-        self.view.setItemDelegate(CellDelegate(self.view))
+        self._delegate = CellDelegate(self.view)
+        self._delegate.owner = self
+        self.view.setItemDelegate(self._delegate)
+        self.freeze = FreezePanes(self.view)
         self.view.setSelectionMode(QAbstractItemView.ExtendedSelection)
         self.view.horizontalHeader().setDefaultSectionSize(96)
         self.view.verticalHeader().setDefaultSectionSize(24)
@@ -168,6 +223,8 @@ class SheetWidget(QWidget):
         top.addWidget(fx)
         top.addWidget(self.bar, 1)
 
+        self._wired: set = set()
+        self._frames: list = []
         self.tabbar = QTabBar()
         self.tabbar.setShape(QTabBar.RoundedSouth)
         self.tabbar.setMovable(True)
@@ -193,9 +250,13 @@ class SheetWidget(QWidget):
         lay.setSpacing(0)
         lay.addWidget(self.toolbar)
         lay.addWidget(self.toolbar2)
+        self.toolbar3 = self._build_toolbar3()
+        lay.addWidget(self.toolbar3)
         lay.addLayout(top)
         lay.addWidget(self.view, 1)
         lay.addLayout(bottom)
+        self.view.horizontalScrollBar().valueChanged.connect(lambda *_: self._place_frames())
+        self.view.verticalScrollBar().valueChanged.connect(lambda *_: self._place_frames())
         self._rebuild_tabs()
 
     # -- the current sheet --------------------------------------------------------------------------------------
@@ -227,6 +288,12 @@ class SheetWidget(QWidget):
         m.dataChanged.connect(self._data_changed)
         self.view.selectionModel().currentChanged.connect(self._current)
         self.view.selectionModel().selectionChanged.connect(lambda *_: self.stats_changed.emit())
+        for other in self.book.models:
+            if other not in self._wired:
+                self._wired.add(other)
+                other.dataChanged.connect(self._update_frames)
+        for other in self.book.models:
+            other.validation_failed = self._invalid
         self._structure_changed()
         self.view.setCurrentIndex(m.index(0, 0))
         self._current(m.index(0, 0))
@@ -242,6 +309,76 @@ class SheetWidget(QWidget):
         for r1, c1, r2, c2 in m.merges:
             self.view.setSpan(r1, c1, r2 - r1 + 1, c2 - c1 + 1)
         self._fit_wrapped_rows()
+        self._apply_hidden_rows()
+        self.freeze.apply(*m.freeze)
+        self._sync_frames()
+
+    def _apply_hidden_rows(self) -> None:
+        hidden = self.model.hidden_rows()
+        for r in range(self.model.rowCount()):
+            want = r in hidden
+            if self.view.isRowHidden(r) != want:
+                self.view.setRowHidden(r, want)
+
+    def _invalid(self, msg: str) -> None:
+        from PySide6.QtCore import QTimer
+        QTimer.singleShot(0, lambda: QMessageBox.warning(self, "Data validation", msg))
+
+    # -- charts floating on the sheet -----------------------------------------------------------------------
+    def _sync_frames(self) -> None:
+        from . import theme
+        for f in getattr(self, "_frames", []):
+            f.setParent(None)
+            f.deleteLater()
+        self._frames = []
+        vp = self.view.viewport()
+        for spec in self.model.charts:
+            f = ChartFrame(vp, spec, lambda name: self.book.model(name), theme.is_dark)
+            f.moved.connect(self._frame_moved)
+            f.edit_requested.connect(self.edit_chart)
+            f.delete_requested.connect(self.delete_chart)
+            self._frames.append(f)
+            f.show()
+        self._place_frames()
+
+    def _place_frames(self) -> None:
+        hs, vs = self.view.horizontalScrollBar().value(), self.view.verticalScrollBar().value()
+        for f in self._frames:
+            f.setGeometry(f.spec.x - hs, f.spec.y - vs, f.spec.w, f.spec.h)
+
+    def _update_frames(self, *_) -> None:
+        for f in getattr(self, "_frames", []):
+            f.update()
+
+    def _frame_moved(self, frame) -> None:
+        hs, vs = self.view.horizontalScrollBar().value(), self.view.verticalScrollBar().value()
+        new = replace(frame.spec, x=frame.x() + hs, y=frame.y() + vs, w=frame.width(), h=frame.height())
+        i = self._frames.index(frame)
+        self.model.charts[i] = new
+        frame.spec = new
+        self._dirty = True
+        self.changed.emit()
+
+    def _names(self) -> list[str]:
+        return [m.name for m in self.book.models]
+
+    def edit_chart(self, frame) -> None:
+        from . import theme
+        i = self._frames.index(frame)
+        dlg = ChartDialog(self, frame.spec, lambda n: self.book.model(n), self._names(), theme.is_dark(), editing=True)
+        if dlg.exec() == QDialog.Accepted:
+            charts = list(self.model.charts)
+            charts[i] = dlg.spec()
+            self.model.set_charts(charts, "Edit chart")
+            self._dirty = True
+            self.changed.emit()
+
+    def delete_chart(self, frame) -> None:
+        i = self._frames.index(frame)
+        charts = [c for j, c in enumerate(self.model.charts) if j != i]
+        self.model.set_charts(charts, "Delete chart")
+        self._dirty = True
+        self.changed.emit()
 
     def _fit_wrapped_rows(self) -> None:
         m = self.model
@@ -305,6 +442,12 @@ class SheetWidget(QWidget):
         menu.addAction("Rename…", lambda: self.rename_sheet(i))
         menu.addAction("Delete", lambda: self.delete_sheet(i))
         menu.addAction("Add sheet", lambda: self.add_sheet())
+        menu.addAction("Duplicate", lambda: self.duplicate_sheet(i))
+        others = [(t, o) for t, o in self.siblings() if o is not self]
+        if others:
+            sub = menu.addMenu("Copy to workbook")
+            for t, o in others:
+                sub.addAction(t, lambda o=o: self.copy_sheet_to(i, o))
         menu.exec(self.tabbar.mapToGlobal(pos))
 
     # -- toolbars ---------------------------------------------------------------------------------------------
@@ -384,7 +527,30 @@ class SheetWidget(QWidget):
         self._menu_button(tb, "Conditional", [("New rule…", self.add_cond), ("Clear rules on this sheet", self.clear_cond)],
                           "Conditional formatting")
         self._act(tb, "Find…", self.show_find, "Ctrl+F", "Find and replace (Ctrl+F)")
-        self._act(tb, "Chart", self.chart, None, "Chart the selected cells")
+        self._act(tb, "Chart", self.chart, None, "Insert a chart for the selected cells")
+        self._act(tb, "Paste link", self.paste_link, None, "Paste the copied cells as links to the originals")
+        self._act(tb, "Table from document", self.insert_table_from_document, None, "Insert a table from an open document")
+        return tb
+
+    def _build_toolbar3(self) -> QToolBar:
+        tb = QToolBar("Data tools")
+        tb.setMovable(False)
+        self._menu_button(tb, "Freeze panes", [
+            ("Freeze top row", lambda: self.freeze_panes("row")), ("Freeze first column", lambda: self.freeze_panes("col")),
+            ("Freeze above and left of the selected cell", lambda: self.freeze_panes("cell")), ("-", None),
+            ("Unfreeze", lambda: self.freeze_panes("none"))], "Keep headings visible while scrolling")
+        self._menu_button(tb, "Filter", [("Filter this column…", lambda: self.filter_column()), ("Clear all filters", self.clear_filters)],
+                          "Show only the rows you want")
+        self._menu_button(tb, "Validation", [("Set rule for selection…", self.data_validation),
+                                             ("Clear rules in selection", self.clear_validation)], "Data validation (drop-down lists, limits)")
+        self._act(tb, "Pivot table", self.create_pivot, None, "Summarise a range into a pivot table on a new sheet")
+        self._act(tb, "Refresh pivots", self.refresh_pivots, None, "Recalculate pivot tables from their data")
+        tb.addSeparator()
+        self._act(tb, "Text to columns", self.text_to_columns, None, "Split text in the selection into columns")
+        self._act(tb, "Remove duplicates", self.remove_duplicates, None, "Remove duplicate rows in the selection")
+        cur = [(label, (lambda s=sym: self.model.apply_format(self.selected_cells(), numfmt="currency", cur=s, decimals=-1)))
+               for label, sym in CURRENCIES.items()]
+        self._menu_button(tb, "Currency", cur, "Show numbers as money in another currency")
         return tb
 
     # -- selection helpers ------------------------------------------------------------------------------------
@@ -427,6 +593,8 @@ class SheetWidget(QWidget):
 
     def _data_changed(self, *_) -> None:
         self._sync_bar()
+        if self.model.filters:
+            self._apply_hidden_rows()
 
     def _commit_bar(self) -> None:
         cur = self.view.currentIndex()
@@ -527,13 +695,171 @@ class SheetWidget(QWidget):
         self.view.setCurrentIndex(self.model.index(tr, tc))
 
     def chart(self) -> None:
+        """Insert a chart for the selected cells on the current sheet."""
+        from . import theme
         r1, c1, r2, c2 = self.selection_bounds()
         if r1 == r2 and c1 == c2:
             QMessageBox.information(self, "Chart", "Select the cells you want to chart first (labels in the first column, numbers next to them).")
             return
-        labels, series = chart_data(self.model, r1, c1, r2, c2)
-        from . import theme
-        ChartDialog(self, labels, series, theme.is_dark()).exec()
+        vp = self.view.viewport()
+        rect = self.view.visualRect(self.model.index(max(r1 - 0, 0), min(c2 + 1, 25)))
+        hs, vs = self.view.horizontalScrollBar().value(), self.view.verticalScrollBar().value()
+        x = (rect.x() if rect.isValid() else 40) + hs + 12
+        y = (self.view.visualRect(self.model.index(r1, c1)).y()) + vs
+        spec = ChartSpec(sheet=self.model.name, r1=r1, c1=c1, r2=r2, c2=c2, x=max(x, 20), y=max(y, 20))
+        dlg = ChartDialog(self, spec, lambda n: self.book.model(n), self._names(), theme.is_dark())
+        if dlg.exec() == QDialog.Accepted:
+            self.model.set_charts(list(self.model.charts) + [dlg.spec()], "Insert chart")
+            self._dirty = True
+            self.changed.emit()
+
+    # -- data tools -------------------------------------------------------------------------------------------
+    def freeze_panes(self, mode: str) -> None:
+        cur = self.view.currentIndex()
+        rows, cols = {"row": (1, 0), "col": (0, 1), "cell": (cur.row(), cur.column()), "none": (0, 0)}[mode]
+        self.model.set_freeze(rows, cols)
+        self._dirty = True
+        self.changed.emit()
+
+    def _filter_bounds(self):
+        m = self.model
+        if m.filter_range:
+            return m.filter_range
+        r1, c1, r2, c2 = self.selection_bounds()
+        if (r1, c1) == (r2, c2):
+            rows, cols = m.used_bounds()
+            return 0, 0, max(rows, 1) - 1, max(cols, 1) - 1
+        return r1, c1, r2, c2
+
+    def filter_column(self, col: int | None = None) -> None:
+        m = self.model
+        rng = self._filter_bounds()
+        col = self.view.currentIndex().column() if col is None else col
+        if not rng[1] <= col <= rng[3]:
+            QMessageBox.information(self, "Filter", "Click a cell in the column you want to filter (inside the table).")
+            return
+        m.filter_range = rng if not m.filter_range else m.filter_range
+        head = str(m.data(m.index(rng[0], col), Qt.DisplayRole) or cell_name(rng[0], col))
+        dlg = sheet_tools.FilterDialog(self, head, m.filter_values(col), set(m.filters[col]) if col in m.filters else None)
+        if dlg.exec() != QDialog.Accepted:
+            if not m.filters:
+                m.filter_range = None
+            return
+        filters = dict(m.filters)
+        allowed = dlg.allowed()
+        if allowed is None:
+            filters.pop(col, None)
+        else:
+            filters[col] = frozenset(allowed)
+        m.set_filter(rng if (filters or m.filter_range) else None, filters)
+        self._dirty = True
+        self.changed.emit()
+
+    def clear_filters(self) -> None:
+        self.model.set_filter(None, {})
+        self._dirty = True
+        self.changed.emit()
+
+    def data_validation(self) -> None:
+        dlg = sheet_tools.ValidationDialog(self, self.selection_bounds())
+        if dlg.exec() == QDialog.Accepted:
+            self.model.add_validation(dlg.validation())
+            self._dirty = True
+            self.changed.emit()
+
+    def clear_validation(self) -> None:
+        self.model.clear_validation(self.selection_bounds())
+
+    def create_pivot(self) -> None:
+        def heads(sheet, b):
+            m = self.book.model(sheet)
+            return [str(m.sheet.display_value(b[0], c) or f"Column {c - b[1] + 1}") for c in range(b[1], b[3] + 1)] if m else []
+        r1, c1, r2, c2 = self.selection_bounds()
+        if (r1, c1) == (r2, c2):
+            rows, cols = self.model.used_bounds()
+            r1, c1, r2, c2 = 0, 0, max(rows, 1) - 1, max(cols, 1) - 1
+        dlg = sheet_tools.PivotDialog(self, [m.name for m in self.book.models], self.model.name, (r1, c1, r2, c2), heads)
+        if dlg.exec() != QDialog.Accepted:
+            return
+        name, n = "Pivot 1", 1
+        while self.book.model(name):
+            n += 1
+            name = f"Pivot {n}"
+        spec = dlg.spec(name)
+        if spec is None:
+            QMessageBox.information(self, "Pivot table", "Check the data range.")
+            return
+        out = self.book.add_sheet(name)
+        out.pivots.append(spec)
+        self._rebuild_tabs(len(self.book.models) - 1)
+        self.refresh_pivots()
+        self._dirty = True
+        self.changed.emit()
+
+    def refresh_pivots(self) -> None:
+        for m in self.book.models:
+            for spec in m.pivots:
+                src = self.book.model(spec.sheet)
+                if src is None:
+                    continue
+                grid = compute_pivot(src, spec)
+                m.sheet.cells.clear()
+                m.formats.clear()
+                ch = {(spec.out_r + i, spec.out_c + j): v for i, row in enumerate(grid) for j, v in enumerate(row) if v is not None}
+                fm = {}
+                for j in range(len(grid[0])):
+                    fm[(spec.out_r, spec.out_c + j)] = Fmt(bold=True, bg="#dbeafe", border="b")
+                for i in range(len(grid)):
+                    fm[(spec.out_r + i, spec.out_c)] = Fmt(bold=True, bg="#dbeafe" if i == 0 else "")
+                if spec.totals:
+                    for j in range(len(grid[0])):
+                        fm[(spec.out_r + len(grid) - 1, spec.out_c + j)] = Fmt(bold=True, border="t")
+                    if spec.col_field >= 0:
+                        for i in range(len(grid)):
+                            fm[(spec.out_r + i, spec.out_c + len(grid[0]) - 1)] = Fmt(bold=True)
+                m.set_cells(ch, "Pivot table", fm)
+                m.col_widths[spec.out_c] = 150
+        self.model.refresh()
+        self._structure_changed()
+
+    def text_to_columns(self) -> None:
+        r1, c1, r2, c2 = self.selection_bounds()
+        if c1 != c2:
+            QMessageBox.information(self, "Text to columns", "Select the cells of one column first.")
+            return
+        sh = self.model.sheet
+        dlg = sheet_tools.TextToColumnsDialog(self, str(sh.display_value(r1, c1) or ""))
+        if dlg.exec() != QDialog.Accepted:
+            return
+        sep = dlg.separator()
+        ch = {}
+        for r in range(r1, r2 + 1):
+            raw = sh.raw(r, c1)
+            if raw is None or (isinstance(raw, str) and raw.startswith("=")):
+                continue
+            for j, part in enumerate(split_text(str(raw), sep)):
+                ch[(r, c1 + j)] = self.model._coerce(part)
+        self.model.set_cells(ch, "Text to columns")
+
+    def remove_duplicates(self) -> None:
+        r1, c1, r2, c2 = self.selection_bounds()
+        if r2 <= r1:
+            QMessageBox.information(self, "Remove duplicates", "Select a table with several rows first.")
+            return
+        sh = self.model.sheet
+        heads = [str(sh.display_value(r1, c) or f"Column {cell_name(0, c)[:-1]}") for c in range(c1, c2 + 1)]
+        dlg = sheet_tools.DedupDialog(self, heads)
+        if dlg.exec() != QDialog.Accepted:
+            return
+        start = r1 + (1 if dlg.has_header.isChecked() else 0)
+        rows = [[sh.raw(r, c) for c in range(c1, c2 + 1)] for r in range(start, r2 + 1)]
+        keep = unique_rows(rows, dlg.key_cols())
+        ch = {}
+        for i in range(len(rows)):
+            for j in range(c2 - c1 + 1):
+                ch[(start + i, c1 + j)] = keep[i][j] if i < len(keep) else None
+        self.model.set_cells(ch, "Remove duplicates")
+        QMessageBox.information(self, "Remove duplicates", f"{len(rows) - len(keep)} duplicate row(s) removed; {len(keep)} kept.")
 
     def insert_rows(self, below: bool = False) -> None:
         r1, _, r2, _ = self.selection_bounds()
@@ -596,7 +922,9 @@ class SheetWidget(QWidget):
         md.setText(self.model.to_tsv(r1, c1, r2, c2))
         payload = {"raw": self.model.raw_block(r1, c1, r2, c2), "origin": [r1, c1],
                    "fmt": [[_fmt_dict(self.model.formats.get((r, c))) for c in range(c1, c2 + 1)] for r in range(r1, r2 + 1)]}
+        payload.update(sheet=self.model.name, book=id(self.book), bounds=[r1, c1, r2, c2])
         md.setData(MIME, json.dumps(payload).encode())
+        md.setHtml(embed.range_html(self.model, r1, c1, r2, c2))
         QGuiApplication.clipboard().setMimeData(md)
         if cut:
             self.delete_selection()
@@ -611,15 +939,88 @@ class SheetWidget(QWidget):
             block = [[shift_formula(v, dr, dc) if isinstance(v, str) and v.startswith("=") else v for v in row] for row in data["raw"]]
             fmts = [[Fmt(**f) if f else None for f in row] for row in data["fmt"]]
             self.model.paste_block(r0, c0, block, fmts)
+        elif md.hasHtml() and "<table" in md.html().lower() and embed.html_table_rows(md.html()):
+            self.model.paste_block(r0, c0, embed.html_table_rows(md.html()))
         elif md.hasText():
             rows = md.text().replace("\r\n", "\n").rstrip("\n").split("\n")
             self.model.paste_block(r0, c0, [r.split("\t") for r in rows])
+
+    def paste_link(self) -> None:
+        """Paste the copied cells as formulas that point at the originals (=Sheet1!A1), so they follow any change."""
+        md = QGuiApplication.clipboard().mimeData()
+        if not md.hasFormat(MIME):
+            QMessageBox.information(self, "Paste link", "Copy some cells in a spreadsheet first, then use Paste link.")
+            return
+        data = json.loads(bytes(md.data(MIME)).decode())
+        if data.get("book") != id(self.book) or "bounds" not in data:
+            QMessageBox.information(self, "Paste link", "Links work between sheets of the same workbook. For another workbook, use Paste (copies the values).")
+            return
+        sheet = data["sheet"]
+        q = f"'{sheet}'" if any(ch in sheet for ch in " -+()&,;") else sheet
+        r1, c1, r2, c2 = data["bounds"]
+        cur = self.view.currentIndex()
+        ch = {(cur.row() + r - r1, cur.column() + c - c1): f"={q}!{cell_name(r, c)}" for r in range(r1, r2 + 1) for c in range(c1, c2 + 1)}
+        self.model.set_cells(ch, "Paste link")
+
+    # -- embedding ---------------------------------------------------------------------------------------------
+    documents = staticmethod(lambda: [])            # set by the main window: -> [(tab title, DocWidget)]
+    siblings = staticmethod(lambda: [])             # set by the main window: -> [(tab title, SheetWidget)] of the other workbooks
+
+    def insert_table_from_document(self) -> None:
+        from .embed_ui import TablePickDialog
+        items = []
+        for title, d in self.documents():
+            for i, t in enumerate(embed.doc_tables(d.edit.document())):
+                items.append((f"{title} — {embed.table_label(i, t)}", t))
+        if not items:
+            QMessageBox.information(self, "Insert table", "No open document has a table yet. Open a document and insert a table in it first.")
+            return
+        dlg = TablePickDialog(self, items)
+        if dlg.exec() == QDialog.Accepted:
+            cur = self.view.currentIndex()
+            self.model.paste_block(cur.row(), cur.column(), embed.table_rows(dlg.table()))
+            self._dirty = True
+            self.changed.emit()
+
+    def _copy_into(self, src: SheetModel, dst_book: Book, name: str) -> SheetModel:
+        m = dst_book.add_sheet(name)
+        m.sheet.cells = dict(src.sheet.cells)
+        m.formats, m.col_widths = dict(src.formats), dict(src.col_widths)
+        m.cond, m.merges, m.charts = list(src.cond), list(src.merges), list(src.charts)
+        m.sheet.invalidate()
+        return m
+
+    def duplicate_sheet(self, i: int | None = None) -> None:
+        i = self.tabbar.currentIndex() if i is None else i
+        src = self.book.models[i]
+        base, n = f"{src.name} (2)", 2
+        while self.book.model(base):
+            n += 1
+            base = f"{src.name} ({n})"
+        self._copy_into(src, self.book, base)
+        self._dirty = True
+        self._rebuild_tabs(len(self.book.models) - 1)
+        self.changed.emit()
+
+    def copy_sheet_to(self, i: int, other: "SheetWidget") -> None:
+        src = self.book.models[i]
+        if any(isinstance(v, str) and v.startswith("=") and "!" in v for v in src.sheet.cells.values()):
+            QMessageBox.information(self, "Copy sheet", "Some formulas on this sheet refer to other sheets of this workbook. They will keep pointing at sheet names that may not exist in the other workbook.")
+        name, n = src.name, 1
+        while other.book.model(name):
+            n += 1
+            name = f"{src.name} ({n})"
+        other._copy_into(src, other.book, name)
+        other._dirty = True
+        other._rebuild_tabs(len(other.book.models) - 1)
+        other.changed.emit()
 
     def _context_menu(self, pos) -> None:
         menu = QMenu(self)
         menu.addAction("Cut", lambda: self.copy(cut=True))
         menu.addAction("Copy", self.copy)
         menu.addAction("Paste", self.paste)
+        menu.addAction("Paste link (follows the original)", self.paste_link)
         menu.addSeparator()
         menu.addAction("Insert row above", lambda: self.insert_rows())
         menu.addAction("Insert column left", lambda: self.insert_cols())
@@ -714,6 +1115,15 @@ class SheetWidget(QWidget):
             return m.name
         from .sheet_model import format_value
         return (f"Average: {format_value(sum(vals) / len(vals))}   ·   Count: {len(vals)}   ·   Sum: {format_value(sum(vals))}")
+
+    recovery_ext = ".xlsx"
+
+    def snapshot(self, path: str) -> None:
+        xlsx_io.save_xlsx(self.book, path)
+
+    def mark_modified(self) -> None:
+        self._dirty = True
+        self.changed.emit()
 
     def open_file(self, path: str) -> None:
         book = xlsx_io.load_csv(path) if path.lower().endswith(".csv") else xlsx_io.load_xlsx(path)

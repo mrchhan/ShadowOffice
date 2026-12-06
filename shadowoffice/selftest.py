@@ -72,8 +72,50 @@ def run(out: str | None) -> int:
         w.export_pdf(str(tmp / "s.pdf"))
         assert (tmp / "s.pdf").read_bytes().startswith(b"%PDF")
 
+    def t_charts():
+        from .chart import ChartSpec, render_pixmap
+        m = SheetModel()
+        for r, (a, b) in enumerate((("x", 1), ("y", 3), ("z", 2))):
+            m.setData(m.index(r, 0), a); m.setData(m.index(r, 1), str(b))
+        m.charts = [ChartSpec(kind="line", sheet="Sheet1", r1=0, c1=0, r2=2, c2=1, title="T")]
+        assert not render_pixmap(m, m.charts[0], 200, 120).isNull()
+        xlsx_io.save_xlsx(m.book, tmp / "c.xlsx")
+        assert xlsx_io.load_xlsx(tmp / "c.xlsx").models[0].charts[0].kind == "line"
+
+    def t_embed():
+        from . import embed
+        m = SheetModel()
+        m.setData(m.index(0, 0), "5")
+        w = DocWidget()
+        t = embed.insert_range_table(w.edit.textCursor(), m, 0, 0, 0, 0)
+        assert embed.table_rows(t) == [["5"]]
+
+    def t_slides():
+        from .slides_widget import SlidesWidget
+        w = SlidesWidget()
+        w.add_slide("Title slide")
+        w.save_file(str(tmp / "a.pptx"))
+        v = SlidesWidget()
+        v.open_file(str(tmp / "a.pptx"))
+        assert len(v.deck["slides"]) == 2
+
+    def t_formats():
+        from . import docformats
+        w = DocWidget()
+        w.edit.setPlainText("Format check")
+        for ext in (".odt", ".rtf", ".md"):
+            w.save_file(str(tmp / ("f" + ext)))
+        w2 = DocWidget()
+        w2.open_file(str(tmp / "f.odt"))
+        assert "Format check" in w2.edit.toPlainText()
+
+    def t_spell():
+        from .spell import Speller
+        s = Speller("en")
+        assert s.is_wrong("helo") and not s.is_wrong("hello")
+
     for n, f in (("brand integrity", t_brand), ("formulas", t_formula), ("xlsx round trip", t_xlsx), ("csv round trip", t_csv),
-                 ("docx round trip", t_docx), ("pdf export", t_pdf), ("sheet pdf export", t_sheetpdf)):
+                 ("docx round trip", t_docx), ("pdf export", t_pdf), ("sheet pdf export", t_sheetpdf), ("charts", t_charts), ("embedding", t_embed), ("slides", t_slides), ("odt/rtf/md", t_formats), ("spell checker", t_spell)):
         check(n, f)
     text = "\n".join(f"{'PASS' if ok else 'FAIL'}  {n}  {msg}".rstrip() for n, ok, msg in results)
     if out:

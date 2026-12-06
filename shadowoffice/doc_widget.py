@@ -1,23 +1,28 @@
 """The Word-style tab: formatting toolbars + a page-width editor on a grey desk."""
 from __future__ import annotations
 
+import json
+
 import datetime as _dt
 from pathlib import Path
 
 from PySide6.QtCore import QSize, Qt, QTimer, Signal
 from PySide6.QtGui import (QAction, QColor, QFont, QImage, QKeySequence, QPdfWriter, QTextBlockFormat, QTextCharFormat,
-                           QTextCursor, QTextDocument, QTextFormat, QTextImageFormat, QTextLength, QTextListFormat)
+                           QTextCursor, QTextDocument, QTextDocumentFragment, QTextFormat, QTextImageFormat, QTextLength, QTextListFormat)
 from PySide6.QtWidgets import (QCheckBox, QColorDialog, QComboBox, QDialog, QDialogButtonBox, QDoubleSpinBox, QFileDialog,
                                QFontComboBox, QFormLayout, QHBoxLayout, QInputDialog, QLabel, QLineEdit, QMenu, QMessageBox,
                                QTextEdit, QToolBar, QToolButton, QVBoxLayout, QWidget)
 
-from . import docx_io, printing
+from . import docx_io, embed, printing
 from .printing import PageSetup
 
 SIZES = [8, 9, 10, 11, 12, 14, 16, 18, 20, 24, 28, 32, 36, 48, 72]
-STYLES = ["Normal", "Heading 1", "Heading 2", "Heading 3", "Heading 4"]
+from . import docformats, docstyles, review
+from .docedit import DocEdit
+from . import spell as spellmod
+STYLES = docstyles.NAMES
 LINE_SPACINGS = [("Single", 100), ("1.15", 115), ("1.5", 150), ("Double", 200)]
-HTML_FILTER = "Word document (*.docx);;HTML page (*.html);;Plain text (*.txt)"
+HTML_FILTER = ("Word document (*.docx);;OpenDocument text (*.odt);;Rich Text (*.rtf);;Markdown (*.md);;HTML page (*.html);;Plain text (*.txt)")
 DPI = 96.0
 PROPORTIONAL = 1                       # QTextBlockFormat.ProportionalHeight
 
@@ -147,7 +152,10 @@ class DocWidget(QWidget):
         self.ps = PageSetup()
         self._find: DocFindDialog | None = None
         self._pages = 1
-        self.edit = QTextEdit()
+        self.style_defs = docstyles.default_defs()
+        self.comments: dict[str, dict] = {}
+        self.spawn = None                     # set by the main window: opens a new document tab
+        self.edit = DocEdit()
         self.edit.setAcceptRichText(True)
         self.edit.setFrameShape(QTextEdit.NoFrame)
         base = QFont(docx_io.DEFAULT_FONT, docx_io.DEFAULT_PT)
@@ -158,6 +166,9 @@ class DocWidget(QWidget):
         self.edit.setStyleSheet("QTextEdit { background:#ffffff; color:#111111; }")
         self.edit.setLineWrapMode(QTextEdit.WidgetWidth)
         self.edit.setVerticalScrollBarPolicy(Qt.ScrollBarAlwaysOn)
+        self.reviewer = review.Reviewer(self.edit.document())
+        self.edit.tracker = self.reviewer
+        self.edit.follow_anchor.connect(self.edit.scrollToAnchor)
         self.edit.document().modificationChanged.connect(lambda *_: self.changed.emit())
         self.edit.document().contentsChanged.connect(self._schedule_stats)
         self.edit.cursorPositionChanged.connect(self._sync)
@@ -168,6 +179,8 @@ class DocWidget(QWidget):
         self._timer.timeout.connect(self._update_pages)
         self.toolbar = self._build_toolbar()
         self.toolbar2 = self._build_toolbar2()
+        self.toolbar3 = self._build_toolbar3()
+        self.panel = self._build_panel()
         desk = QWidget()
         desk.setObjectName("desk")
         desk.setStyleSheet("#desk { background:#c9ced8; }")
@@ -176,11 +189,13 @@ class DocWidget(QWidget):
         row.addStretch(1)
         row.addWidget(self.edit)
         row.addStretch(1)
+        row.addWidget(self.panel)
         lay = QVBoxLayout(self)
         lay.setContentsMargins(0, 0, 0, 0)
         lay.setSpacing(0)
         lay.addWidget(self.toolbar)
         lay.addWidget(self.toolbar2)
+        lay.addWidget(self.toolbar3)
         lay.addWidget(desk, 1)
         self.apply_setup(self.ps, mark=False)
 
@@ -306,11 +321,225 @@ class DocWidget(QWidget):
             ("Delete row", lambda: self.table_op("del_row")), ("Delete column", lambda: self.table_op("del_col")),
             ("Merge selected cells", lambda: self.table_op("merge")), ("Split cell", lambda: self.table_op("split"))])
         self._menu_button(tb, "Insert", [
-            ("Picture…", self.insert_picture), ("Link…", self.insert_link), ("Horizontal line", self.insert_rule),
+            ("Picture…", self.insert_picture), ("PDF…", self.insert_pdf), ("Table or chart from spreadsheet…", self.insert_from_spreadsheet),
+            ("Chart…", self.insert_chart), ("Link…", self.insert_link), ("Horizontal line", self.insert_rule),
             ("Page break", self.insert_page_break), ("Date", self.insert_date)])
         self._act(tb, "Page setup", self.page_setup_dialog, None, "Margins, orientation, header, footer, page numbers")
         self._act(tb, "Find…", self.show_find, "Ctrl+F", "Find and replace (Ctrl+F)")
         return tb
+
+    # -- review toolbar ---------------------------------------------------------------------------------------
+    def _build_toolbar3(self) -> QToolBar:
+        tb = QToolBar("Review")
+        tb.setMovable(False)
+        self.a_spell = self._act(tb, "Spelling", self.toggle_spelling, None, "Underline misspelled words (right-click a word for suggestions)", True)
+        self.a_spell.setChecked(True)
+        self._menu_button(tb, "Language", [(n, lambda c=c: self.set_spell_language(c)) for n, c in spellmod.LANGUAGES.items()], "Spell-check language")
+        tb.addSeparator()
+        self.a_track = self._act(tb, "Track changes", self.toggle_tracking, None, "Record insertions and deletions so they can be accepted or rejected", True)
+        self._menu_button(tb, "Review", [("Next change", self.next_change), ("-", None), ("Accept change", lambda: self.resolve(True, True)),
+                                         ("Reject change", lambda: self.resolve(False, True)), ("Accept all", lambda: self.resolve(True)),
+                                         ("Reject all", lambda: self.resolve(False))], "Accept or reject tracked changes")
+        self._act(tb, "Comment", self.add_comment, None, "Add a comment to the selected text")
+        self.a_panel = self._act(tb, "Comments panel", self.toggle_panel, None, "Show all comments", True)
+        self._act(tb, "Footnote", self.add_footnote, None, "Insert a footnote at the cursor")
+        self._menu_button(tb, "Contents", [("Insert table of contents", self.insert_toc), ("Update table of contents", self.update_toc)],
+                          "Table of contents built from the headings")
+        self._menu_button(tb, "Styles", [("Update style from selection", self.update_style)], "Redefine the paragraph style from your formatting")
+        self._act(tb, "Refresh from spreadsheet", lambda: self.refresh_embedded(), None, "Update tables and charts that came from a spreadsheet")
+        self._act(tb, "Mail merge", self.mail_merge, None, "Fill {{Field}} placeholders from a spreadsheet")
+        return tb
+
+    def _build_panel(self) -> QWidget:
+        from PySide6.QtWidgets import QListWidget, QPushButton
+        p = QWidget()
+        p.setFixedWidth(250)
+        p.setVisible(False)
+        self.comment_list = QListWidget()
+        self.comment_list.itemClicked.connect(self._goto_comment)
+        edit, rem = QPushButton("Edit"), QPushButton("Delete")
+        edit.clicked.connect(self.edit_comment)
+        rem.clicked.connect(self.delete_comment)
+        lay = QVBoxLayout(p)
+        lay.setContentsMargins(6, 0, 6, 6)
+        lay.addWidget(QLabel("Comments"))
+        lay.addWidget(self.comment_list, 1)
+        row = QHBoxLayout()
+        row.addWidget(edit)
+        row.addWidget(rem)
+        lay.addLayout(row)
+        return p
+
+    def toggle_spelling(self) -> None:
+        self.edit.set_spelling(self.a_spell.isChecked())
+
+    def set_spell_language(self, code: str) -> None:
+        self.edit.speller.set_language(code)
+        self.edit.highlighter.rehighlight()
+
+    def toggle_tracking(self) -> None:
+        self.reviewer.on = self.a_track.isChecked()
+
+    def resolve(self, accept: bool, current: bool = False) -> None:
+        only = None
+        if current:
+            c = self.edit.textCursor()
+            only = (c.selectionStart(), max(c.selectionEnd(), c.selectionStart() + 1))
+        n = self.reviewer.resolve(accept, only)
+        if not n and not self.reviewer.changes():
+            QMessageBox.information(self, "Review", "There are no tracked changes.")
+
+    def next_change(self) -> None:
+        hit = self.reviewer.next_change(self.edit.textCursor().position())
+        if hit is None:
+            QMessageBox.information(self, "Review", "There are no tracked changes.")
+            return
+        c = self.edit.textCursor()
+        c.setPosition(hit[0])
+        c.setPosition(hit[1], QTextCursor.KeepAnchor)
+        self.edit.setTextCursor(c)
+
+    # comments
+    def add_comment(self, text: str | None = None) -> None:
+        import uuid
+        cur = self.edit.textCursor()
+        if not cur.hasSelection():
+            cur.select(QTextCursor.WordUnderCursor)
+        if not cur.hasSelection():
+            QMessageBox.information(self, "Comment", "Select the text you want to comment on first.")
+            return
+        if text is None:
+            text, ok = QInputDialog.getMultiLineText(self, "Comment", "Comment:")
+            if not ok or not text.strip():
+                return
+        cid = uuid.uuid4().hex[:6]
+        self.comments[cid] = {"author": self.reviewer.author, "text": text.strip(), "date": self.reviewer._now()}
+        review.apply_comment(self.edit.document(), cur.selectionStart(), cur.selectionEnd(), cid)
+        self._refresh_comments()
+        self.panel.setVisible(True)
+        self.a_panel.setChecked(True)
+
+    def toggle_panel(self) -> None:
+        self._refresh_comments()
+        self.panel.setVisible(self.a_panel.isChecked())
+
+    def _refresh_comments(self) -> None:
+        self.comment_list.clear()
+        rngs = review.comment_ranges(self.edit.document())
+        from PySide6.QtWidgets import QListWidgetItem
+        for cid, (a, b) in sorted(rngs.items(), key=lambda kv: kv[1]):
+            info = self.comments.get(cid, {"author": "?", "text": ""})
+            c = QTextCursor(self.edit.document())
+            c.setPosition(a)
+            c.setPosition(b, QTextCursor.KeepAnchor)
+            it = QListWidgetItem(f"{info['author']}: {info['text']}\n   on “{c.selectedText()[:30]}”")
+            it.setData(Qt.UserRole, cid)
+            self.comment_list.addItem(it)
+
+    def _goto_comment(self, item) -> None:
+        a, b = review.comment_ranges(self.edit.document()).get(item.data(Qt.UserRole), (0, 0))
+        c = self.edit.textCursor()
+        c.setPosition(a)
+        c.setPosition(b, QTextCursor.KeepAnchor)
+        self.edit.setTextCursor(c)
+
+    def edit_comment(self) -> None:
+        it = self.comment_list.currentItem()
+        if it is None:
+            return
+        cid = it.data(Qt.UserRole)
+        text, ok = QInputDialog.getMultiLineText(self, "Comment", "Comment:", self.comments[cid]["text"])
+        if ok and text.strip():
+            self.comments[cid]["text"] = text.strip()
+            self._refresh_comments()
+
+    def delete_comment(self) -> None:
+        it = self.comment_list.currentItem()
+        if it is None:
+            return
+        cid = it.data(Qt.UserRole)
+        review.clear_comment(self.edit.document(), cid)
+        self.comments.pop(cid, None)
+        self._refresh_comments()
+
+    # footnotes
+    def add_footnote(self, text: str | None = None) -> None:
+        if text is None:
+            text, ok = QInputDialog.getMultiLineText(self, "Footnote", "Footnote text:")
+            if not ok or not text.strip():
+                return
+        review.insert_footnote(self.edit.document(), self.edit.textCursor(), text.strip().replace("\n", " "))
+
+    # table of contents
+    def page_of(self, block) -> int:
+        y = self.edit.document().documentLayout().blockBoundingRect(block).top()
+        return max(1, int(y / max(1, self.ps.content_px(DPI)[1])) + 1)
+
+    def insert_toc(self) -> None:
+        if not docstyles.headings(self.edit.document()):
+            QMessageBox.information(self, "Table of contents", "Give some paragraphs a Heading style first (the Normal ▾ box in the toolbar).")
+            return
+        docstyles.build_toc(self.edit.document(), self.edit.textCursor(), self.page_of, self.ps.content_px(DPI)[0] - 8)
+
+    def update_toc(self) -> None:
+        if not docstyles.update_toc(self.edit.document(), self.page_of, self.ps.content_px(DPI)[0] - 8):
+            QMessageBox.information(self, "Table of contents", "This document has no table of contents yet.")
+
+    # mail merge
+    def mail_merge(self) -> None:
+        from . import merge
+        from .embed_ui import default_range
+        srcs = self._sources()
+        if not srcs:
+            QMessageBox.information(self, "Mail merge", "Open the spreadsheet with your records first (first row = field names).")
+            return
+        dlg = merge.MergeDialog(self, srcs, merge.placeholders(self.edit.document()), default_range)
+        if dlg.exec() != QDialog.Accepted:
+            return
+        from .chart import parse_range_text
+        src = srcs[dlg.src.currentIndex()]
+        p = parse_range_text(dlg.rng.text(), src.model.name)
+        if p is None:
+            QMessageBox.warning(self, "Mail merge", "Enter a range such as A1:E20.")
+            return
+        _, r1, c1, r2, c2 = p
+        heads, recs = merge.records_from(src.model, r1, c1, r2, c2)
+        if not recs:
+            QMessageBox.information(self, "Mail merge", "The range has no records below the field-name row.")
+            return
+        self.merge_records(recs, dlg.out.currentIndex(), dlg.name_col.text().strip())
+
+    def merge_records(self, recs: list[dict], mode: int, name_col: str = "") -> None:
+        from . import merge
+        doc = self.edit.document()
+        if mode == 0:
+            out = merge.combine(doc, recs)
+            w = self.spawn() if self.spawn else None
+            if w is None:
+                return
+            w.edit.setDocument(out) if False else None
+            cur = w.edit.textCursor()
+            cur.insertFragment(QTextDocumentFragment(out))
+            w.apply_setup(self.ps, mark=False)
+            w.edit.document().setModified(True)
+            return
+        folder = QFileDialog.getExistingDirectory(self, "Save merged files in…")
+        if not folder:
+            return
+        for i, rec in enumerate(recs, 1):
+            base = merge.safe_name(rec.get(name_col, "") if name_col else "", f"Record {i}")
+            filled = merge.fill(doc, rec)
+            target = Path(folder) / (base + (".pdf" if mode == 1 else ".docx"))
+            n = 2
+            while target.exists():
+                target = target.with_name(f"{base} ({n}){target.suffix}")
+                n += 1
+            if mode == 1:
+                w = QPdfWriter(str(target))
+                printing.paint_document(w, filled, self.ps)
+            else:
+                docx_io.save_docx(filled, target, self.ps)
+        QMessageBox.information(self, "Mail merge", f"{len(recs)} file(s) saved in {folder}.")
 
     # -- formatting -------------------------------------------------------------------------------------------
     def _merge(self, fn) -> None:
@@ -374,23 +603,13 @@ class DocWidget(QWidget):
         self.edit.setFocus()
 
     def set_style(self, name: str) -> None:
-        cur = self.edit.textCursor()
-        lvl = STYLES.index(name)
-        bf = cur.blockFormat()
-        bf.setHeadingLevel(lvl)
-        cur.beginEditBlock()
-        cur.setBlockFormat(bf)
-        cf = QTextCharFormat()
-        cf.setFontPointSize(docx_io.HEADING_PT[lvl] if lvl else docx_io.DEFAULT_PT)
-        cf.setFontWeight(QFont.Bold if lvl else QFont.Normal)
-        sel = QTextCursor(cur)
-        sel.movePosition(QTextCursor.StartOfBlock)
-        sel.movePosition(QTextCursor.EndOfBlock, QTextCursor.KeepAnchor)
-        sel.mergeCharFormat(cf)
-        cur.endEditBlock()
-        self.edit.setTextCursor(cur)
-        self.edit.mergeCurrentCharFormat(cf)                              # what is typed next in an empty line
+        docstyles.apply_style(self.edit, name, self.style_defs)
         self.edit.setFocus()
+
+    def update_style(self) -> None:
+        """Redefine the current paragraph style from the text at the cursor (and restyle every paragraph that uses it)."""
+        name = docstyles.block_style(self.edit.textCursor().block())
+        docstyles.update_style_from_cursor(self.edit, name, self.style_defs)
 
     def make_list(self, style) -> None:
         cur = self.edit.textCursor()
@@ -476,6 +695,9 @@ class DocWidget(QWidget):
         if img.isNull():
             QMessageBox.warning(self, "Picture", "That file could not be read as an image.")
             return
+        self.insert_image(img)
+
+    def insert_image(self, img: QImage, link: dict | None = None) -> None:
         name = f"pic{id(img)}"
         self.edit.document().addResource(QTextDocument.ImageResource, name, img)
         fmt = QTextImageFormat()
@@ -483,7 +705,83 @@ class DocWidget(QWidget):
         w = min(img.width(), int(self.ps.content_px(DPI)[0] * 0.9))
         fmt.setWidth(w)
         fmt.setHeight(img.height() * w / img.width())
+        if link:
+            fmt.setProperty(embed.PROP_LINK, json.dumps(link))
         self.edit.textCursor().insertImage(fmt)
+
+    # -- embedding from the spreadsheet -----------------------------------------------------------------------
+    workbooks = staticmethod(lambda: [])            # set by the main window: -> [(tab title, SheetWidget)]
+
+    def _sources(self, with_table: bool = False):
+        from .embed_ui import Source
+        out = [Source(f"{title} — {m.name}", m, w) for title, w in self.workbooks() for m in w.book.models]
+        if with_table:
+            tabs = embed.doc_tables(self.edit.document())
+            cur = self.edit.textCursor().currentTable()
+            for i, t in enumerate(tabs):
+                if cur is not None and t.firstPosition() == cur.firstPosition():
+                    out.append(Source("This document — " + embed.table_label(i, t), embed.rows_to_model(embed.table_rows(t), "Table"), None))
+        return out
+
+    def insert_from_spreadsheet(self, chart_only: bool = False) -> None:
+        from .chart import ChartDialog, ChartSpec, render_pixmap
+        from .embed_ui import EmbedDialog
+        from . import theme
+        srcs = self._sources(with_table=chart_only)
+        if not srcs:
+            QMessageBox.information(self, "Insert from spreadsheet", "Open or create a spreadsheet tab first" + (", or click inside a table of this document." if chart_only else "."))
+            return
+        dlg = EmbedDialog(self, srcs, chart_only)
+        if dlg.exec() != QDialog.Accepted:
+            return
+        src, (r1, c1, r2, c2), mode, idx = dlg.choice()
+        m = src.model
+        title = src.label.rsplit(" — ", 1)[0]
+        if mode == "table":
+            link = {"kind": "table", "wb": title, "sheet": m.name, "box": [r1, c1, r2, c2]} if src.widget is not None else None
+            embed.insert_range_table(self.edit.textCursor(), m, r1, c1, r2, c2, link=link)
+            return
+        if mode == "existing":
+            spec = m.charts[idx]
+            self.insert_image(render_pixmap(src.model.book.model(spec.sheet) or m, spec, 1200, int(1200 * spec.h / max(spec.w, 1))).toImage(),
+                              self._chart_link(title, spec) if src.widget is not None else None)
+            return
+        names = [x.name for x in m.book.models]
+        spec = ChartSpec(sheet=m.name, r1=r1, c1=c1, r2=r2, c2=c2)
+        cd = ChartDialog(self, spec, lambda n: m.book.model(n), names, False)
+        cd.setWindowTitle("Chart to insert")
+        if cd.exec() == QDialog.Accepted:
+            s = cd.spec()
+            self.insert_image(render_pixmap(m.book.model(s.sheet) or m, s, 1200, int(1200 * s.h / max(s.w, 1))).toImage(),
+                              self._chart_link(title, s) if src.widget is not None else None)
+
+    @staticmethod
+    def _chart_link(title: str, spec) -> dict:
+        from dataclasses import asdict
+        return {"kind": "chart", "wb": title, "spec": asdict(spec)}
+
+    def refresh_embedded(self, quiet: bool = False) -> tuple[int, int]:
+        """Update every table and chart that was inserted from a spreadsheet with the spreadsheet's current numbers."""
+        from .chart import ChartSpec, render_pixmap
+
+        def find(link):
+            wbs = self.workbooks()
+            w = next((w for t, w in wbs if t == link.get("wb")), None)
+            if w is None:
+                return None
+            return w.book.model(link["sheet"] if link["kind"] == "table" else link["spec"]["sheet"])
+
+        def chart(link, model):
+            spec = ChartSpec(**link["spec"])
+            return render_pixmap(model, spec, 1200, int(1200 * spec.h / max(spec.w, 1))).toImage()
+        ok, missing = embed.refresh_links(self.edit.document(), find, chart)
+        if not quiet:
+            QMessageBox.information(self, "Refresh from spreadsheet", f"{ok} table(s)/chart(s) updated." + (f" {missing} could not be updated because their spreadsheet is not open." if missing else "")
+                                    if ok or missing else "This document has no tables or charts linked to a spreadsheet.")
+        return ok, missing
+
+    def insert_chart(self) -> None:
+        self.insert_from_spreadsheet(chart_only=True)
 
     def insert_link(self) -> None:
         url, ok = QInputDialog.getText(self, "Link", "Address (https://…):")
@@ -534,7 +832,7 @@ class DocWidget(QWidget):
                      (self.a_just, Qt.AlignJustify)):
             a.setChecked(bool(al & k))
         bf = self.edit.textCursor().blockFormat()
-        self.style_box.setCurrentIndex(min(bf.headingLevel(), len(STYLES) - 1))
+        self.style_box.setCurrentIndex(STYLES.index(docstyles.block_style(self.edit.textCursor().block())))
         lh = int(bf.lineHeight()) if int(bf.lineHeightType()) == PROPORTIONAL and bf.lineHeight() > 0 else 100
         self.spacing.setCurrentIndex(next((i for i, (_, p) in enumerate(LINE_SPACINGS) if abs(p - lh) < 3), 0))
         fam = cf.fontFamilies()
@@ -585,15 +883,76 @@ class DocWidget(QWidget):
         doc = self.edit.document()
         ps = PageSetup()
         if low.endswith(".docx"):
-            ps = docx_io.load_docx(doc, path)
+            self.comments = {}
+            ps = docx_io.load_docx(doc, path, self.comments)
         elif low.endswith((".html", ".htm")):
             doc.setHtml(Path(path).read_text(encoding="utf-8", errors="replace"))
+        elif low.endswith(".odt"):
+            doc.setHtml(docformats.odt_to_html(path))
+            self._style_headings()
+        elif low.endswith(".rtf"):
+            doc.setPlainText(docformats.read_rtf(path))
+        elif low.endswith((".md", ".markdown")):
+            doc.setMarkdown(Path(path).read_text(encoding="utf-8", errors="replace"))
+            self._style_headings()
+        elif low.endswith(".pdf"):
+            doc.setHtml(docformats.pdf_to_html(path))
+            self._style_headings()
         else:
             doc.setPlainText(Path(path).read_text(encoding="utf-8", errors="replace"))
         self.apply_setup(ps, mark=False)
         doc.setModified(False)
         doc.clearUndoRedoStacks()
         self.path = Path(path)
+        self._refresh_comments()
+
+    def _style_headings(self) -> None:
+        """Give headings imported from other formats the same look as the style box produces."""
+        doc = self.edit.document()
+        blk = doc.begin()
+        while blk.isValid():
+            lvl = blk.blockFormat().headingLevel()
+            if 1 <= lvl <= 4:
+                docstyles.style_block(QTextCursor(blk), f"Heading {lvl}", self.style_defs)
+            blk = blk.next()
+        f = QTextCharFormat()
+        f.setFontFamilies([self.edit.document().defaultFont().family()])
+        c = QTextCursor(doc)
+        c.select(QTextCursor.Document)
+        c.mergeCharFormat(f)
+
+    def insert_pdf(self, path: str | None = None, mode: str | None = None) -> None:
+        """Insert a PDF: its pages as pictures, or its text as editable paragraphs."""
+        if not path:
+            path, _ = QFileDialog.getOpenFileName(self, "Insert PDF", "", "PDF (*.pdf)")
+        if not path:
+            return
+        if mode is None:
+            mode, ok = QInputDialog.getItem(self, "Insert PDF", "Insert as:", ["Editable text (best effort)", "Pages as pictures"], 0, False)
+            if not ok:
+                return
+        cur = self.edit.textCursor()
+        if mode.startswith("Pages"):
+            for i, img in enumerate(docformats.pdf_pages_as_images(path)):
+                if i:
+                    cur.insertBlock()
+                self.edit.setTextCursor(cur)
+                self.insert_image(img)
+                cur = self.edit.textCursor()
+        else:
+            tmp = QTextDocument()
+            tmp.setHtml(docformats.pdf_to_html(path))
+            cur.insertFragment(QTextDocumentFragment(tmp))
+            self._style_headings()
+
+    recovery_ext = ".docx"
+
+    def snapshot(self, path: str) -> None:
+        docx_io.save_docx(self.edit.document(), path, self.ps, self.comments)
+
+    def mark_modified(self) -> None:
+        self.edit.document().setModified(True)
+        self.changed.emit()
 
     def save_file(self, path: str) -> None:
         low = path.lower()
@@ -602,8 +961,14 @@ class DocWidget(QWidget):
             Path(path).write_text(doc.toHtml(), encoding="utf-8")
         elif low.endswith(".txt"):
             Path(path).write_text(doc.toPlainText(), encoding="utf-8")
+        elif low.endswith(".odt"):
+            docformats.write_odt(doc, path)
+        elif low.endswith(".rtf"):
+            docformats.write_rtf(doc, path)
+        elif low.endswith((".md", ".markdown")):
+            Path(path).write_text(doc.toMarkdown(), encoding="utf-8")
         else:
-            docx_io.save_docx(doc, path, self.ps)
+            docx_io.save_docx(doc, path, self.ps, self.comments)
         doc.setModified(False)
         self.path = Path(path)
 

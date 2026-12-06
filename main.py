@@ -24,6 +24,7 @@ def main() -> int:
     for p in sys.argv[1:]:
         win.open_path(p)
     win.show()
+    win.offer_recovery()
     return app.exec()
 
 
