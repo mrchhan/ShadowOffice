@@ -8,27 +8,34 @@ By Shadow Creative Studio - Hassan Malik - hassanmalik.net@gmail.com
 ## What it does
 
 **Documents (Word-style)**
-- Fonts, sizes, bold / italic / underline / strikethrough, text and highlight colours
-- Headings, alignment, bullet and numbered lists, indent
-- Tables, pictures, links, horizontal line
-- Open and save `.docx` (also `.html` and `.txt`), export to PDF, print
+- Fonts, sizes, bold / italic / underline / strikethrough / sub- and superscript, text and highlight colours
+- Headings, alignment, line spacing, bullet and numbered lists, indent, page breaks
+- Tables (insert / delete rows and columns, merge and split cells), pictures, links, horizontal line, date
+- **Page setup**: orientation, margins, header, footer, page numbers
+- Find and replace, word count, page count
+- Open and save `.docx` (also `.html` and `.txt`), **print preview**, print, export to PDF
 
 **Spreadsheets (Excel-style)**
-- Formulas: `+ - * / ^ & %`, comparisons, cell references (`A1`, `$A$1`) and ranges (`A1:A10`)
-- Functions: SUM, AVERAGE, MIN, MAX, COUNT, COUNTA, MEDIAN, IF, IFERROR, AND, OR, NOT, ROUND, ABS, SQRT, POWER, MOD, INT,
-  LEN, UPPER, LOWER, TRIM, CONCAT, LEFT, RIGHT, MID, SUMIF, COUNTIF, VLOOKUP, PI, TODAY, NOW
-- Formatting (bold, colours, alignment), number formats (number, currency, percent, date)
-- Undo / redo, copy and paste (formulas adjust), fill down (Ctrl+D), sort, AutoSum, bar / line / pie chart
-- Open and save `.xlsx` and `.csv`
+- Multiple sheets, with formulas across sheets (`=Sheet2!A1*2`)
+- About 80 functions: SUM, AVERAGE, COUNT, MIN, MAX, MEDIAN, IF, IFERROR, AND, OR, ROUND, SUMIF(S), COUNTIF(S), AVERAGEIF,
+  VLOOKUP, XLOOKUP, INDEX, MATCH, CHOOSE, TEXT, TEXTJOIN, LEFT, RIGHT, MID, FIND, SUBSTITUTE, LARGE, SMALL, RANK, STDEV, DATE,
+  YEAR, MONTH, DAY, TODAY, NOW and more (anything else shows `#NAME?`)
+- Merge cells, borders, wrap text, font size, number formats (number, currency, percent, date), more / fewer decimals
+- Conditional formatting, insert / delete rows and columns (formulas follow), undo / redo, copy and paste (formulas adjust)
+- Fill down / right, sort, AutoSum, find and replace, bar / line / pie charts
+- Open and save `.xlsx` (all sheets) and `.csv`; print preview, print and PDF export
 
 ## Honest limits
 
-ShadowOffice covers everyday use. It is **not** a full replacement for Microsoft Office:
-- Word files: headings, text formatting, lists, tables and pictures are kept. Text boxes, tracked changes, comments,
-  headers/footers and advanced styles are not.
-- Excel files: values, formulas, basic formatting and number formats are kept for the first sheet. Multiple sheets, pivot
-  tables, macros, conditional formatting and Excel's own charts are not.
-- Only the functions listed above exist. Others show `#NAME?`.
+ShadowOffice covers everyday work. It is **not** a full replacement for Microsoft Office:
+- **Word files:** headings, text formatting, lists, tables, pictures, links, page setup and header/footer are kept. Text boxes,
+  tracked changes, comments, footnotes, styles beyond the basics and vertically merged table cells are not.
+- **Excel files:** values, formulas, basic formatting, borders, merged cells, column widths, number formats and simple
+  conditional formats are kept for every sheet. Pivot tables, macros, data validation, freeze panes, Excel charts and
+  images are not. Formulas are saved without cached results, so apps that do not recalculate (some file previewers) show
+  them empty until opened in a spreadsheet program.
+- The document editor shows one continuous page (no page boundaries while typing). Use Print preview to see page breaks.
+- There is no spell checker.
 - Always keep a copy of important originals before saving over them.
 
 ## Run from source

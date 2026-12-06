@@ -34,18 +34,18 @@ def run(out: str | None) -> int:
     def t_xlsx():
         m = SheetModel()
         m.setData(m.index(0, 0), "4"); m.setData(m.index(1, 0), "=A1*A1")
-        xlsx_io.save_xlsx(m, tmp / "a.xlsx")
-        m2 = SheetModel()
-        xlsx_io.load_xlsx(m2, tmp / "a.xlsx")
-        assert m2.sheet.display_value(1, 0) == 16
+        m2 = m.book.add_sheet("Second")
+        m2.setData(m2.index(0, 0), "=Sheet1!A2+1")
+        xlsx_io.save_xlsx(m.book, tmp / "a.xlsx")
+        book = xlsx_io.load_xlsx(tmp / "a.xlsx")
+        assert [x.name for x in book.models] == ["Sheet1", "Second"]
+        assert book.models[0].sheet.display_value(1, 0) == 16 and book.models[1].sheet.display_value(0, 0) == 17
 
     def t_csv():
         m = SheetModel()
         m.setData(m.index(0, 0), "x"); m.setData(m.index(0, 1), "5")
         xlsx_io.save_csv(m, tmp / "a.csv")
-        m2 = SheetModel()
-        xlsx_io.load_csv(m2, tmp / "a.csv")
-        assert m2.sheet.raw(0, 1) == 5
+        assert xlsx_io.load_csv(tmp / "a.csv").models[0].sheet.raw(0, 1) == 5
 
     def t_docx():
         w = DocWidget()
@@ -56,13 +56,24 @@ def run(out: str | None) -> int:
         assert "Hello from ShadowOffice" in w2.edit.toPlainText()
 
     def t_pdf():
+        from .printing import PageSetup
         w = DocWidget()
-        w.edit.setPlainText("PDF export check")
+        w.edit.setPlainText("PDF export check\n" * 300)
+        w.apply_setup(PageSetup(header="Header", footer="Footer", numbers=True))
         w.export_pdf(str(tmp / "a.pdf"))
         assert (tmp / "a.pdf").read_bytes().startswith(b"%PDF")
+        w._update_pages()
+        assert w.page_count() >= 2
+
+    def t_sheetpdf():
+        from .sheet_widget import SheetWidget
+        w = SheetWidget()
+        w.model.setData(w.model.index(0, 0), "hello")
+        w.export_pdf(str(tmp / "s.pdf"))
+        assert (tmp / "s.pdf").read_bytes().startswith(b"%PDF")
 
     for n, f in (("brand integrity", t_brand), ("formulas", t_formula), ("xlsx round trip", t_xlsx), ("csv round trip", t_csv),
-                 ("docx round trip", t_docx), ("pdf export", t_pdf)):
+                 ("docx round trip", t_docx), ("pdf export", t_pdf), ("sheet pdf export", t_sheetpdf)):
         check(n, f)
     text = "\n".join(f"{'PASS' if ok else 'FAIL'}  {n}  {msg}".rstrip() for n, ok, msg in results)
     if out:

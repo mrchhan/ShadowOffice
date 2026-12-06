@@ -1,42 +1,158 @@
-"""The spreadsheet tab: formula bar, formatting toolbar and the grid."""
+"""The spreadsheet tab: formula bar, formatting toolbars, the grid and the sheet tabs."""
 from __future__ import annotations
 
 import json
+from dataclasses import replace
 from pathlib import Path
 
-from PySide6.QtCore import QItemSelectionModel, QMimeData, Qt, Signal
-from PySide6.QtGui import QAction, QColor, QGuiApplication, QKeySequence
-from PySide6.QtWidgets import (QAbstractItemView, QColorDialog, QComboBox, QHBoxLayout, QHeaderView, QLabel, QLineEdit,
-                               QMessageBox, QTableView, QToolBar, QVBoxLayout, QWidget)
+from PySide6.QtCore import QItemSelection, QItemSelectionModel, QMimeData, QRect, Qt, Signal
+from PySide6.QtGui import QAction, QColor, QGuiApplication, QKeySequence, QPen
+from PySide6.QtWidgets import (QAbstractItemView, QCheckBox, QColorDialog, QComboBox, QDialog, QDialogButtonBox,
+                               QFormLayout, QHBoxLayout, QHeaderView, QInputDialog, QLabel, QLineEdit, QMenu, QMessageBox,
+                               QStyleOptionViewItem, QStyledItemDelegate, QTabBar, QTableView, QToolBar, QToolButton,
+                               QVBoxLayout, QWidget)
 
-from . import xlsx_io
+from . import printing, xlsx_io
 from .chart import ChartDialog, chart_data
 from .formula import cell_name, parse_ref, shift_formula
-from .sheet_model import NUMFMTS, Fmt, SheetModel
+from .sheet_model import COND_COLORS, COND_OPS, NUMFMTS, Book, CondRule, Fmt, SheetModel
 
 MIME = "application/x-shadowoffice-cells"
+FONT_SIZES = ["Default", "8", "9", "10", "11", "12", "14", "16", "18", "20", "24", "28", "36"]
+
+
+class CellDelegate(QStyledItemDelegate):
+    """Draws cell borders and wraps text in cells that have 'wrap' on."""
+
+    def initStyleOption(self, option, index):                         # noqa: N802
+        super().initStyleOption(option, index)
+        m = index.model()
+        if m.fmt(index.row(), index.column()).wrap:
+            option.features |= QStyleOptionViewItem.WrapText
+
+    def paint(self, painter, option, index):
+        super().paint(painter, option, index)
+        b = index.model().fmt(index.row(), index.column()).border
+        if b:
+            painter.save()
+            painter.setPen(QPen(QColor("#1c2433"), 1.4))
+            r = option.rect.adjusted(0, 0, -1, -1)
+            if "t" in b:
+                painter.drawLine(r.topLeft(), r.topRight())
+            if "b" in b:
+                painter.drawLine(r.bottomLeft(), r.bottomRight())
+            if "l" in b:
+                painter.drawLine(r.topLeft(), r.bottomLeft())
+            if "r" in b:
+                painter.drawLine(r.topRight(), r.bottomRight())
+            painter.restore()
+
+
+class FindDialog(QDialog):
+    def __init__(self, sheet: "SheetWidget") -> None:
+        super().__init__(sheet)
+        self.sw = sheet
+        self.setWindowTitle("Find and replace")
+        self.find = QLineEdit()
+        self.repl = QLineEdit()
+        self.case = QCheckBox("Match case")
+        self.whole = QCheckBox("Match entire cell")
+        self.msg = QLabel("")
+        form = QFormLayout()
+        form.addRow("Find:", self.find)
+        form.addRow("Replace with:", self.repl)
+        form.addRow(self.case)
+        form.addRow(self.whole)
+        bb = QHBoxLayout()
+        for text, fn in (("Find next", self._next), ("Replace", self._rep), ("Replace all", self._all), ("Close", self.close)):
+            b = QToolButton()
+            b.setText(text)
+            b.setToolButtonStyle(Qt.ToolButtonTextOnly)
+            b.clicked.connect(lambda *_, f=fn: f())
+            bb.addWidget(b)
+        lay = QVBoxLayout(self)
+        lay.addLayout(form)
+        lay.addLayout(bb)
+        lay.addWidget(self.msg)
+        self.find.returnPressed.connect(self._next)
+
+    def _next(self) -> None:
+        hit = self.sw.find_next(self.find.text(), self.case.isChecked(), self.whole.isChecked())
+        self.msg.setText("" if hit else "Not found.")
+
+    def _rep(self) -> None:
+        ok = self.sw.replace_current(self.find.text(), self.repl.text(), self.case.isChecked(), self.whole.isChecked())
+        self.msg.setText("" if ok else "Not found.")
+
+    def _all(self) -> None:
+        n = self.sw.replace_all(self.find.text(), self.repl.text(), self.case.isChecked(), self.whole.isChecked())
+        self.msg.setText(f"Replaced {n} cell{'s' if n != 1 else ''}.")
+
+
+class CondDialog(QDialog):
+    def __init__(self, parent, range_text: str) -> None:
+        super().__init__(parent)
+        self.setWindowTitle("New conditional format")
+        self.rng = QLineEdit(range_text)
+        self.op = QComboBox()
+        self.op.addItems(list(COND_OPS))
+        self.v1 = QLineEdit()
+        self.v2 = QLineEdit()
+        self.v2.setPlaceholderText("and (for Between)")
+        self.color = QComboBox()
+        self.color.addItems(list(COND_COLORS))
+        form = QFormLayout()
+        form.addRow("Apply to:", self.rng)
+        form.addRow("Format cells that are:", self.op)
+        form.addRow("Value:", self.v1)
+        form.addRow("", self.v2)
+        form.addRow("Format:", self.color)
+        bb = QDialogButtonBox(QDialogButtonBox.Ok | QDialogButtonBox.Cancel)
+        bb.accepted.connect(self.accept)
+        bb.rejected.connect(self.reject)
+        lay = QVBoxLayout(self)
+        lay.addLayout(form)
+        lay.addWidget(bb)
+
+    def rule(self) -> CondRule | None:
+        a, _, b = self.rng.text().strip().partition(":")
+        try:
+            r1, c1 = parse_ref(a)
+            r2, c2 = parse_ref(b or a)
+        except Exception:
+            return None
+        if not self.v1.text().strip():
+            return None
+        bg, fg = COND_COLORS[self.color.currentText()]
+        return CondRule(min(r1, r2), min(c1, c2), max(r1, r2), max(c1, c2), COND_OPS[self.op.currentText()],
+                        self.v1.text().strip(), self.v2.text().strip(), bg, fg)
 
 
 class SheetWidget(QWidget):
     changed = Signal()
-
+    stats_changed = Signal()
     kind = "sheet"
 
     def __init__(self) -> None:
         super().__init__()
         self.path: Path | None = None
-        self.model = SheetModel()
+        self.book = Book()
+        self._applying = False
+        self._dirty = False                   # sheet added / renamed / deleted / moved (not on the undo stack)
+        self._find_dialog: FindDialog | None = None
+        first = self.book.add_sheet("Sheet1")
         self.view = QTableView()
-        self.view.setModel(self.model)
+        self.view.setItemDelegate(CellDelegate(self.view))
         self.view.setSelectionMode(QAbstractItemView.ExtendedSelection)
         self.view.horizontalHeader().setDefaultSectionSize(96)
         self.view.verticalHeader().setDefaultSectionSize(24)
         self.view.horizontalHeader().setSectionResizeMode(QHeaderView.Interactive)
-        self.view.setAlternatingRowColors(False)
+        self.view.horizontalHeader().sectionResized.connect(self._col_resized)
         self.view.setEditTriggers(QAbstractItemView.DoubleClicked | QAbstractItemView.EditKeyPressed | QAbstractItemView.AnyKeyPressed)
-        self.view.selectionModel().currentChanged.connect(self._current)
-        self.model.dataChanged.connect(self._data_changed)
-        self.model.undo.cleanChanged.connect(self._emit_changed)
+        self.view.setContextMenuPolicy(Qt.CustomContextMenu)
+        self.view.customContextMenuRequested.connect(self._context_menu)
+        self.book.undo.cleanChanged.connect(self._emit_changed)
+        self.book.undo.indexChanged.connect(self._emit_changed)
 
         self.name_box = QLineEdit()
         self.name_box.setFixedWidth(80)
@@ -52,26 +168,146 @@ class SheetWidget(QWidget):
         top.addWidget(fx)
         top.addWidget(self.bar, 1)
 
+        self.tabbar = QTabBar()
+        self.tabbar.setShape(QTabBar.RoundedSouth)
+        self.tabbar.setMovable(True)
+        self.tabbar.setExpanding(False)
+        self.tabbar.currentChanged.connect(self._sheet_changed)
+        self.tabbar.tabMoved.connect(self._tab_moved)
+        self.tabbar.setContextMenuPolicy(Qt.CustomContextMenu)
+        self.tabbar.customContextMenuRequested.connect(self._tab_menu)
+        self.tabbar.tabBarDoubleClicked.connect(self.rename_sheet)
+        add = QToolButton()
+        add.setText("+")
+        add.setToolTip("Add sheet")
+        add.clicked.connect(lambda *_: self.add_sheet())
+        bottom = QHBoxLayout()
+        bottom.setContentsMargins(4, 0, 4, 0)
+        bottom.addWidget(add)
+        bottom.addWidget(self.tabbar, 1)
+
         self.toolbar = self._build_toolbar()
+        self.toolbar2 = self._build_toolbar2()
         lay = QVBoxLayout(self)
         lay.setContentsMargins(0, 0, 0, 0)
         lay.setSpacing(0)
         lay.addWidget(self.toolbar)
+        lay.addWidget(self.toolbar2)
         lay.addLayout(top)
         lay.addWidget(self.view, 1)
-        self.view.setCurrentIndex(self.model.index(0, 0))
+        lay.addLayout(bottom)
+        self._rebuild_tabs()
 
-    def _emit_changed(self, *_) -> None:
-        try:
-            self.changed.emit()
-        except RuntimeError:                                            # widget already deleted during shutdown
-            pass
+    # -- the current sheet --------------------------------------------------------------------------------------
+    @property
+    def model(self) -> SheetModel:
+        return self.view.model()
 
-    def _data_changed(self, *_) -> None:
-        self._sync_bar()
-        self._emit_changed()
+    def _rebuild_tabs(self, select: int = 0) -> None:
+        self.tabbar.blockSignals(True)
+        while self.tabbar.count():
+            self.tabbar.removeTab(0)
+        for m in self.book.models:
+            self.tabbar.addTab(m.name)
+        self.tabbar.blockSignals(False)
+        select = max(0, min(select, len(self.book.models) - 1))
+        self.tabbar.setCurrentIndex(select)
+        self._show_model(self.book.models[select])
 
-    # -- toolbar ----------------------------------------------------------------------------------------------
+    def _show_model(self, m: SheetModel) -> None:
+        old = self.view.model()
+        if old is not None:
+            try:
+                old.structure_changed.disconnect(self._structure_changed)
+                old.dataChanged.disconnect(self._data_changed)
+            except (RuntimeError, TypeError):
+                pass
+        self.view.setModel(m)
+        m.structure_changed.connect(self._structure_changed)
+        m.dataChanged.connect(self._data_changed)
+        self.view.selectionModel().currentChanged.connect(self._current)
+        self.view.selectionModel().selectionChanged.connect(lambda *_: self.stats_changed.emit())
+        self._structure_changed()
+        self.view.setCurrentIndex(m.index(0, 0))
+        self._current(m.index(0, 0))
+
+    def _structure_changed(self) -> None:
+        m = self.model
+        self._applying = True
+        h = self.view.horizontalHeader()
+        for c in range(m.columnCount()):
+            h.resizeSection(c, m.col_widths.get(c, 96))
+        self._applying = False
+        self.view.clearSpans()
+        for r1, c1, r2, c2 in m.merges:
+            self.view.setSpan(r1, c1, r2 - r1 + 1, c2 - c1 + 1)
+        self._fit_wrapped_rows()
+
+    def _fit_wrapped_rows(self) -> None:
+        m = self.model
+        wrap_rows = {r for (r, c), f in m.formats.items() if f.wrap}
+        for r in wrap_rows:
+            self.view.resizeRowToContents(r)
+
+    def _sheet_changed(self, i: int) -> None:
+        if 0 <= i < len(self.book.models):
+            self._show_model(self.book.models[i])
+
+    def _tab_moved(self, frm: int, to: int) -> None:
+        self._dirty = True
+        self.book.models.insert(to, self.book.models.pop(frm))
+        engine = {m.name: m.sheet for m in self.book.models}
+        self.book.engine.clear()
+        self.book.engine.update(engine)
+
+    def add_sheet(self, name: str | None = None) -> SheetModel:
+        m = self.book.add_sheet(name)
+        self._dirty = True
+        self._rebuild_tabs(len(self.book.models) - 1)
+        self.changed.emit()
+        return m
+
+    def rename_sheet(self, i: int | None = None) -> None:
+        i = self.tabbar.currentIndex() if i is None else i
+        m = self.book.models[i]
+        new, ok = QInputDialog.getText(self, "Rename sheet", "Sheet name:", text=m.name)
+        if ok and new.strip():
+            if self.book.rename(m, new):
+                self.tabbar.setTabText(i, m.name)
+                self._dirty = True
+                self.model.refresh()
+                self.changed.emit()
+            else:
+                QMessageBox.warning(self, "Rename sheet", "That name is empty, already used, or has characters that are not allowed ( [ ] : * ? / \\ ! ' ).")
+
+    def delete_sheet(self, i: int | None = None) -> None:
+        i = self.tabbar.currentIndex() if i is None else i
+        if len(self.book.models) < 2:
+            QMessageBox.information(self, "Delete sheet", "A workbook needs at least one sheet.")
+            return
+        m = self.book.models[i]
+        if QMessageBox.question(self, "Delete sheet", f"Delete “{m.name}”? This cannot be undone.") != QMessageBox.Yes:
+            return
+        self.book.models.pop(i)
+        del self.book.engine[m.name]
+        self.book.undo.clear()
+        for other in self.book.models:
+            other.sheet.invalidate()
+        self._dirty = True
+        self._rebuild_tabs(max(0, i - 1))
+        self.changed.emit()
+
+    def _tab_menu(self, pos) -> None:
+        i = self.tabbar.tabAt(pos)
+        if i < 0:
+            return
+        menu = QMenu(self)
+        menu.addAction("Rename…", lambda: self.rename_sheet(i))
+        menu.addAction("Delete", lambda: self.delete_sheet(i))
+        menu.addAction("Add sheet", lambda: self.add_sheet())
+        menu.exec(self.tabbar.mapToGlobal(pos))
+
+    # -- toolbars ---------------------------------------------------------------------------------------------
     def _act(self, tb, text, slot, shortcut=None, tip=None):
         a = QAction(text, self)
         a.triggered.connect(lambda *_: slot())
@@ -82,6 +318,21 @@ class SheetWidget(QWidget):
         tb.addAction(a)
         return a
 
+    def _menu_button(self, tb, text, items, tip=""):
+        btn = QToolButton()
+        btn.setText(text + " ▾")
+        btn.setToolTip(tip or text)
+        btn.setPopupMode(QToolButton.InstantPopup)
+        menu = QMenu(btn)
+        for label, fn in items:
+            if label == "-":
+                menu.addSeparator()
+            else:
+                menu.addAction(label, fn)
+        btn.setMenu(menu)
+        tb.addWidget(btn)
+        return btn
+
     def _build_toolbar(self) -> QToolBar:
         tb = QToolBar("Sheet")
         tb.setMovable(False)
@@ -90,22 +341,49 @@ class SheetWidget(QWidget):
         self.a_under = self._act(tb, "U", lambda: self._toggle("underline"), "Ctrl+U", "Underline (Ctrl+U)")
         for a, css in ((self.a_bold, "font-weight:bold"), (self.a_italic, "font-style:italic"), (self.a_under, "text-decoration:underline")):
             tb.widgetForAction(a).setStyleSheet(css)
+        self.size_box = QComboBox()
+        self.size_box.addItems(FONT_SIZES)
+        self.size_box.setToolTip("Font size")
+        self.size_box.activated.connect(lambda i: self.model.apply_format(self.selected_cells(), size=0 if i == 0 else int(FONT_SIZES[i])))
+        tb.addWidget(self.size_box)
         tb.addSeparator()
         self._act(tb, "Left", lambda: self._align("left"))
         self._act(tb, "Center", lambda: self._align("center"))
         self._act(tb, "Right", lambda: self._align("right"))
+        self._act(tb, "Wrap", self.toggle_wrap, None, "Wrap text in the cell")
+        self._act(tb, "Merge", self.toggle_merge, None, "Merge / unmerge the selected cells")
         tb.addSeparator()
-        self._act(tb, "Fill colour", lambda: self._color("bg"))
-        self._act(tb, "Text colour", lambda: self._color("fg"))
+        self._act(tb, "Fill", lambda: self._color("bg"), None, "Fill colour")
+        self._act(tb, "Text", lambda: self._color("fg"), None, "Text colour")
+        self._menu_button(tb, "Borders", [
+            ("All borders", lambda: self._border("all")), ("Outside borders", lambda: self._border("outside")),
+            ("Bottom border", lambda: self._border("bottom")), ("Top border", lambda: self._border("top")),
+            ("-", None), ("No borders", lambda: self._border("none"))])
         tb.addSeparator()
         self.numfmt = QComboBox()
         self.numfmt.addItems(list(NUMFMTS))
-        self.numfmt.activated.connect(lambda i: self.model.apply_format(self.selected_cells(), numfmt=list(NUMFMTS.values())[i] or ""))
+        self.numfmt.activated.connect(lambda i: self.model.apply_format(self.selected_cells(), numfmt=list(NUMFMTS.values())[i] or "", decimals=-1))
         tb.addWidget(self.numfmt)
+        self._act(tb, ".0→.00", lambda: self._decimals(1), None, "More decimal places")
+        self._act(tb, ".00→.0", lambda: self._decimals(-1), None, "Fewer decimal places")
+        return tb
+
+    def _build_toolbar2(self) -> QToolBar:
+        tb = QToolBar("Sheet tools")
+        tb.setMovable(False)
+        self._menu_button(tb, "Insert", [
+            ("Row above", lambda: self.insert_rows()), ("Row below", lambda: self.insert_rows(below=True)),
+            ("Column left", lambda: self.insert_cols()), ("Column right", lambda: self.insert_cols(right=True))])
+        self._menu_button(tb, "Delete", [("Selected rows", self.delete_rows), ("Selected columns", self.delete_cols),
+                                         ("-", None), ("Clear contents", self.delete_selection)])
         tb.addSeparator()
-        self._act(tb, "Sort A→Z", lambda: self._sort(False), None, "Sort the used rows by the current column, A to Z")
-        self._act(tb, "Sort Z→A", lambda: self._sort(True), None, "Sort the used rows by the current column, Z to A")
-        self._act(tb, "Σ Sum", self.autosum, None, "Put =SUM() of the cells above/left in the next cell")
+        self._act(tb, "Sort A→Z", lambda: self._sort(False), None, "Sort by the current column, A to Z")
+        self._act(tb, "Sort Z→A", lambda: self._sort(True), None, "Sort by the current column, Z to A")
+        self._act(tb, "Σ Sum", self.autosum, None, "AutoSum")
+        tb.addSeparator()
+        self._menu_button(tb, "Conditional", [("New rule…", self.add_cond), ("Clear rules on this sheet", self.clear_cond)],
+                          "Conditional formatting")
+        self._act(tb, "Find…", self.show_find, "Ctrl+F", "Find and replace (Ctrl+F)")
         self._act(tb, "Chart", self.chart, None, "Chart the selected cells")
         return tb
 
@@ -122,6 +400,11 @@ class SheetWidget(QWidget):
         rs, cs = [c[0] for c in cells], [c[1] for c in cells]
         return min(rs), min(cs), max(rs), max(cs)
 
+    def select_range(self, r1: int, c1: int, r2: int, c2: int) -> None:
+        m = self.model
+        self.view.setCurrentIndex(m.index(r1, c1))
+        self.view.selectionModel().select(QItemSelection(m.index(r1, c1), m.index(r2, c2)), QItemSelectionModel.ClearAndSelect)
+
     def _current(self, cur, _prev=None) -> None:
         if cur.isValid():
             self.name_box.setText(cell_name(cur.row(), cur.column()))
@@ -134,6 +417,16 @@ class SheetWidget(QWidget):
             f = self.model.fmt(cur.row(), cur.column())
             vals = list(NUMFMTS.values())
             self.numfmt.setCurrentIndex(vals.index(f.numfmt or None) if (f.numfmt or None) in vals else 0)
+            self.size_box.setCurrentIndex(FONT_SIZES.index(str(f.size)) if str(f.size) in FONT_SIZES else 0)
+
+    def _emit_changed(self, *_) -> None:
+        try:
+            self.changed.emit()
+        except RuntimeError:                                            # widget already deleted during shutdown
+            pass
+
+    def _data_changed(self, *_) -> None:
+        self._sync_bar()
 
     def _commit_bar(self) -> None:
         cur = self.view.currentIndex()
@@ -142,14 +435,24 @@ class SheetWidget(QWidget):
         self.view.setCurrentIndex(self.model.index(min(cur.row() + 1, self.model.rowCount() - 1), cur.column()))
 
     def _goto(self) -> None:
+        text = self.name_box.text().strip()
+        if "!" in text:                                                  # Sheet2!B4
+            sheet, _, text = text.rpartition("!")
+            m = self.book.model(sheet.strip("'"))
+            if m is not None:
+                self.tabbar.setCurrentIndex(self.book.models.index(m))
         try:
-            r, c = parse_ref(self.name_box.text().strip())
+            r, c = parse_ref(text)
         except Exception:
             return
         idx = self.model.index(r, c)
         self.view.setCurrentIndex(idx)
         self.view.scrollTo(idx)
         self.view.setFocus()
+
+    def _col_resized(self, col: int, _old: int, new: int) -> None:
+        if not self._applying and self.view.model() is not None:
+            self.model.col_widths[col] = new
 
     # -- formatting / editing actions -------------------------------------------------------------------------
     def _toggle(self, attr):
@@ -163,8 +466,42 @@ class SheetWidget(QWidget):
         if col.isValid():
             self.model.apply_format(self.selected_cells(), **{attr: col.name()})
 
+    def _decimals(self, delta: int) -> None:
+        cells = self.selected_cells()
+        fm = {}
+        for r, c in cells:
+            f = self.model.fmt(r, c)
+            cur = f.decimals
+            if cur < 0:
+                v = self.model.sheet.display_value(r, c)
+                s = f"{v:.10g}" if isinstance(v, float) else ""
+                cur = len(s.split(".")[1]) if "." in s else (2 if f.numfmt in ("number", "currency", "percent") else 0)
+            fm[(r, c)] = replace(f, decimals=max(0, min(10, cur + delta)))
+        from .sheet_model import _SetCells
+        self.model.undo.push(_SetCells(self.model, {}, fm, "Decimals"))
+
+    def _border(self, mode: str) -> None:
+        self.model.set_border(self.selection_bounds(), mode)
+
+    def toggle_wrap(self) -> None:
+        cells = self.selected_cells()
+        on = not all(self.model.fmt(r, c).wrap for r, c in cells)
+        self.model.apply_format(cells, wrap=on)
+        for r in {r for r, _ in cells}:
+            if on:
+                self.view.resizeRowToContents(r)
+            else:
+                self.view.setRowHeight(r, 24)
+
+    def toggle_merge(self) -> None:
+        b = self.selection_bounds()
+        merged = any(m[0] <= b[2] and b[0] <= m[2] and m[1] <= b[3] and b[1] <= m[3] for m in self.model.merges)
+        self.model.merge(b, on=not merged)
+
     def _sort(self, desc):
-        self.model.sort_column(self.view.currentIndex().column(), desc)
+        r1, c1, r2, c2 = self.selection_bounds()
+        bounds = (r1, c1, r2, c2) if (r2 > r1 and c2 >= c1) else None
+        self.model.sort_column(self.view.currentIndex().column(), desc, bounds=bounds)
 
     def autosum(self) -> None:
         r1, c1, r2, c2 = self.selection_bounds()
@@ -198,17 +535,57 @@ class SheetWidget(QWidget):
         from . import theme
         ChartDialog(self, labels, series, theme.is_dark()).exec()
 
+    def insert_rows(self, below: bool = False) -> None:
+        r1, _, r2, _ = self.selection_bounds()
+        self.model.insert_rows(r2 + 1 if below else r1, r2 - r1 + 1)
+
+    def delete_rows(self) -> None:
+        r1, _, r2, _ = self.selection_bounds()
+        self.model.delete_rows(r1, r2 - r1 + 1)
+
+    def insert_cols(self, right: bool = False) -> None:
+        _, c1, _, c2 = self.selection_bounds()
+        self.model.insert_cols(c2 + 1 if right else c1, c2 - c1 + 1)
+
+    def delete_cols(self) -> None:
+        _, c1, _, c2 = self.selection_bounds()
+        self.model.delete_cols(c1, c2 - c1 + 1)
+
+    def add_cond(self) -> None:
+        r1, c1, r2, c2 = self.selection_bounds()
+        rng = cell_name(r1, c1) + (f":{cell_name(r2, c2)}" if (r1, c1) != (r2, c2) else "")
+        dlg = CondDialog(self, rng)
+        if dlg.exec() == QDialog.Accepted:
+            rule = dlg.rule()
+            if rule is None:
+                QMessageBox.warning(self, "Conditional format", "Enter a valid range (like A1:C10) and a value.")
+            else:
+                self.model.add_cond(rule)
+
+    def clear_cond(self) -> None:
+        self.model.clear_cond()
+
     def fill_down(self) -> None:
         r1, c1, r2, c2 = self.selection_bounds()
         if r2 == r1:
             r2 = r1 + 1
-            r1 -= 0
         ch = {}
         for c in range(c1, c2 + 1):
             src = self.model.sheet.raw(r1, c)
             for r in range(r1 + 1, r2 + 1):
                 ch[(r, c)] = shift_formula(src, r - r1, 0) if isinstance(src, str) and src.startswith("=") else src
         self.model.set_cells(ch, "Fill down")
+
+    def fill_right(self) -> None:
+        r1, c1, r2, c2 = self.selection_bounds()
+        if c2 == c1:
+            c2 = c1 + 1
+        ch = {}
+        for r in range(r1, r2 + 1):
+            src = self.model.sheet.raw(r, c1)
+            for c in range(c1 + 1, c2 + 1):
+                ch[(r, c)] = shift_formula(src, 0, c - c1) if isinstance(src, str) and src.startswith("=") else src
+        self.model.set_cells(ch, "Fill right")
 
     def delete_selection(self) -> None:
         self.model.set_cells({c: None for c in self.selected_cells()}, "Clear")
@@ -238,6 +615,76 @@ class SheetWidget(QWidget):
             rows = md.text().replace("\r\n", "\n").rstrip("\n").split("\n")
             self.model.paste_block(r0, c0, [r.split("\t") for r in rows])
 
+    def _context_menu(self, pos) -> None:
+        menu = QMenu(self)
+        menu.addAction("Cut", lambda: self.copy(cut=True))
+        menu.addAction("Copy", self.copy)
+        menu.addAction("Paste", self.paste)
+        menu.addSeparator()
+        menu.addAction("Insert row above", lambda: self.insert_rows())
+        menu.addAction("Insert column left", lambda: self.insert_cols())
+        menu.addAction("Delete rows", self.delete_rows)
+        menu.addAction("Delete columns", self.delete_cols)
+        menu.addAction("Clear contents", self.delete_selection)
+        menu.exec(self.view.viewport().mapToGlobal(pos))
+
+    # -- find / replace ---------------------------------------------------------------------------------------
+    def show_find(self) -> None:
+        if self._find_dialog is None:
+            self._find_dialog = FindDialog(self)
+        self._find_dialog.show()
+        self._find_dialog.find.setFocus()
+        self._find_dialog.find.selectAll()
+
+    @staticmethod
+    def _hit(raw: str, needle: str, case: bool, whole: bool) -> bool:
+        a, b = (raw, needle) if case else (raw.lower(), needle.lower())
+        return a == b if whole else b in a
+
+    def find_next(self, needle: str, case=False, whole=False) -> bool:
+        if not needle:
+            return False
+        sh = self.model.sheet
+        cur = self.view.currentIndex()
+        here = (cur.row(), cur.column())
+        keys = sorted(sh.cells)
+        after = [k for k in keys if k > here] + [k for k in keys if k <= here]
+        for k in after:
+            if self._hit(sh.raw_text(*k), needle, case, whole):
+                self.view.setCurrentIndex(self.model.index(*k))
+                self.view.scrollTo(self.model.index(*k))
+                return True
+        return False
+
+    def replace_current(self, needle: str, new: str, case=False, whole=False) -> bool:
+        sh = self.model.sheet
+        cur = self.view.currentIndex()
+        key = (cur.row(), cur.column())
+        if sh.raw(*key) is not None and self._hit(sh.raw_text(*key), needle, case, whole):
+            self._replace_in(key, needle, new, case, whole)
+        return self.find_next(needle, case, whole)
+
+    def _replace_in(self, key, needle, new, case, whole) -> None:
+        import re
+        raw = self.model.sheet.raw_text(*key)
+        out = new if whole else re.sub(re.escape(needle), lambda _m: new, raw, flags=0 if case else re.I)
+        self.model.set_cells({key: self.model._coerce(out)}, "Replace")
+
+    def replace_all(self, needle: str, new: str, case=False, whole=False) -> int:
+        if not needle:
+            return 0
+        import re
+        sh = self.model.sheet
+        ch = {}
+        for k in sorted(sh.cells):
+            raw = sh.raw_text(*k)
+            if self._hit(raw, needle, case, whole):
+                out = new if whole else re.sub(re.escape(needle), lambda _m: new, raw, flags=0 if case else re.I)
+                ch[k] = self.model._coerce(out)
+        if ch:
+            self.model.set_cells(ch, "Replace all")
+        return len(ch)
+
     def keyPressEvent(self, ev):                                        # noqa: N802
         if ev.matches(QKeySequence.Copy):
             self.copy()
@@ -249,23 +696,65 @@ class SheetWidget(QWidget):
             self.delete_selection()
         elif ev.key() == Qt.Key_D and ev.modifiers() & Qt.ControlModifier:
             self.fill_down()
+        elif ev.key() == Qt.Key_R and ev.modifiers() & Qt.ControlModifier:
+            self.fill_right()
         else:
             super().keyPressEvent(ev)
 
-    # -- files ------------------------------------------------------------------------------------------------
+    # -- files and output -------------------------------------------------------------------------------------
     @property
     def modified(self) -> bool:
-        return not self.model.undo.isClean()
+        return self._dirty or not self.book.undo.isClean()
+
+    def stats_text(self) -> str:
+        m = self.model
+        vals = [v for r, c in self.selected_cells() if m.sheet.raw(r, c) is not None
+                and isinstance(v := m.sheet.display_value(r, c), (int, float)) and not isinstance(v, bool)]
+        if len(self.selected_cells()) < 2 or not vals:
+            return m.name
+        from .sheet_model import format_value
+        return (f"Average: {format_value(sum(vals) / len(vals))}   ·   Count: {len(vals)}   ·   Sum: {format_value(sum(vals))}")
 
     def open_file(self, path: str) -> None:
-        (xlsx_io.load_csv if path.lower().endswith(".csv") else xlsx_io.load_xlsx)(self.model, path)
+        book = xlsx_io.load_csv(path) if path.lower().endswith(".csv") else xlsx_io.load_xlsx(path)
+        old = self.book
+        self.book = book
+        self.book.undo.cleanChanged.connect(self._emit_changed)
+        self.book.undo.indexChanged.connect(self._emit_changed)
+        self.view.setModel(None)
+        self._rebuild_tabs(0)
+        old.deleteLater()
         self.path = Path(path)
-        self.model.undo.setClean()
+        self._dirty = False
+        self.book.undo.setClean()
 
     def save_file(self, path: str) -> None:
-        (xlsx_io.save_csv if path.lower().endswith(".csv") else xlsx_io.save_xlsx)(self.model, path)
+        if path.lower().endswith(".csv"):
+            xlsx_io.save_csv(self.model, path)
+        else:
+            xlsx_io.save_xlsx(self.book, path)
         self.path = Path(path)
-        self.model.undo.setClean()
+        self._dirty = False
+        self.book.undo.setClean()
+
+    def print_doc(self):
+        b = self.selection_bounds()
+        only = b if b[0] != b[2] or b[1] != b[3] else None
+        return printing.sheet_document(self.model, only)
+
+    def page_setup(self) -> printing.PageSetup:
+        r, c = self.model.used_bounds()
+        return printing.PageSetup(landscape=c > 7, margin_tb=15, margin_lr=12, header=self.model.name,
+                                  numbers=True)
+
+    def export_pdf(self, path: str) -> None:
+        from PySide6.QtGui import QPdfWriter
+        w = QPdfWriter(path)
+        w.setTitle(self.path.stem if self.path else self.model.name)
+        printing.paint_document(w, self.print_doc(), self.page_setup())
+
+    def print_to(self, printer) -> None:
+        printing.paint_document(printer, self.print_doc(), self.page_setup())
 
     @property
     def filters(self) -> str:

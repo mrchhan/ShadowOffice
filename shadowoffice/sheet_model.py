@@ -1,18 +1,23 @@
-"""Table model for the spreadsheet: raw entries + formats on top of formula.Sheet, with undo."""
+"""Workbook + table model for the spreadsheet: raw entries, formats, merges and conditional formats on top of
+formula.Sheet, one shared undo stack for the whole workbook."""
 from __future__ import annotations
 
 import datetime as _dt
 from dataclasses import dataclass, replace
 from typing import Any
 
-from PySide6.QtCore import QAbstractTableModel, QModelIndex, Qt
+from PySide6.QtCore import QAbstractTableModel, QModelIndex, QObject, Qt, Signal
 from PySide6.QtGui import QBrush, QColor, QFont, QUndoCommand, QUndoStack
 
-from .formula import ErrorValue, MAX_COLS, MAX_ROWS, Sheet, index_to_col, parse_literal, shift_formula
+from .formula import DateValue, ErrorValue, MAX_COLS, MAX_ROWS, Sheet, index_to_col, parse_literal, shift_formula
 
-COLS, ROWS = 26, 500
+COLS, ROWS = 26, 1000
 NUMFMTS = {"General": None, "Number (1,234.56)": "number", "Integer": "integer", "Currency": "currency",
            "Percent": "percent", "Date (YYYY-MM-DD)": "date"}
+COND_OPS = {"Greater than": ">", "Less than": "<", "Equal to": "=", "Between": "between", "Text contains": "contains"}
+COND_COLORS = {"Light red fill, dark red text": ("#ffc7ce", "#9c0006"), "Yellow fill, dark yellow text": ("#ffeb9c", "#9c5700"),
+               "Green fill, dark green text": ("#c6efce", "#006100"), "Light blue fill": ("#bdd7ee", "#1f3864"),
+               "Orange fill": ("#f8cbad", "#843c0c")}
 
 
 @dataclass(frozen=True)
@@ -24,35 +29,159 @@ class Fmt:
     bg: str = ""
     align: str = ""          # "", "left", "center", "right"
     numfmt: str = ""         # "", number, integer, currency, percent, date
+    size: int = 0            # 0 = default
+    wrap: bool = False
+    border: str = ""         # any of "t", "b", "l", "r"
+    decimals: int = -1       # -1 = by number format
 
 
-def format_value(v: Any, numfmt: str = "") -> str:
+@dataclass(frozen=True)
+class CondRule:
+    r1: int
+    c1: int
+    r2: int
+    c2: int
+    op: str                  # > < = between contains
+    v1: str
+    v2: str = ""
+    bg: str = "#ffc7ce"
+    fg: str = "#9c0006"
+
+    def covers(self, r: int, c: int) -> bool:
+        return self.r1 <= r <= self.r2 and self.c1 <= c <= self.c2
+
+    def test(self, v: Any) -> bool:
+        if v is None or isinstance(v, ErrorValue):
+            return False
+        if self.op == "contains":
+            return self.v1.lower() in str(v).lower()
+        try:
+            a = float(v)
+            b = float(self.v1)
+            if self.op == ">":
+                return a > b
+            if self.op == "<":
+                return a < b
+            if self.op == "=":
+                return a == b
+            if self.op == "between":
+                lo, hi = sorted((b, float(self.v2)))
+                return lo <= a <= hi
+        except (TypeError, ValueError):
+            return self.op == "=" and str(v).lower() == self.v1.lower()
+        return False
+
+
+def format_value(v: Any, numfmt: str = "", decimals: int = -1) -> str:
     if v is None:
         return ""
     if isinstance(v, ErrorValue):
         return str(v)
     if isinstance(v, bool):
         return "TRUE" if v else "FALSE"
+    if isinstance(v, DateValue):
+        d = _dt.date(1899, 12, 30) + _dt.timedelta(days=int(v))
+        frac = float(v) - int(v)
+        if frac > 1e-9:
+            secs = round(frac * 86400)
+            return f"{d.isoformat()} {secs // 3600:02d}:{secs % 3600 // 60:02d}"
+        return d.isoformat()
     if isinstance(v, (int, float)):
+        dec = decimals
         if numfmt == "number":
-            return f"{v:,.2f}"
+            return f"{v:,.{2 if dec < 0 else dec}f}"
         if numfmt == "integer":
             return f"{round(v):,}"
         if numfmt == "currency":
-            return f"{'-' if v < 0 else ''}${abs(v):,.2f}"
+            return f"{'-' if v < 0 else ''}${abs(v):,.{2 if dec < 0 else dec}f}"
         if numfmt == "percent":
-            return f"{v * 100:.2f}%"
+            return f"{v * 100:.{2 if dec < 0 else dec}f}%"
         if numfmt == "date":
             try:
                 return (_dt.date(1899, 12, 30) + _dt.timedelta(days=int(v))).isoformat()
             except (OverflowError, ValueError):
                 return str(v)
+        if dec >= 0:
+            return f"{v:.{dec}f}"
         if isinstance(v, float):
             if v.is_integer() and abs(v) < 1e15:
                 return str(int(v))
             return f"{v:.10g}"
         return str(v)
     return str(v)
+
+
+class Book(QObject):
+    """The workbook: sheets in order, one undo stack."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.engine: dict[str, Sheet] = {}
+        self.models: list["SheetModel"] = []
+        self.undo = QUndoStack(self)
+
+    def unique_name(self, base: str = "Sheet") -> str:
+        n = len(self.models) + 1
+        while f"{base}{n}" in self.engine:
+            n += 1
+        return f"{base}{n}"
+
+    def add_sheet(self, name: str | None = None) -> "SheetModel":
+        m = SheetModel(self, name or self.unique_name())
+        return m
+
+    def model(self, name: str) -> "SheetModel | None":
+        return next((m for m in self.models if m.name.lower() == name.lower()), None)
+
+    def capture(self):
+        return [(m, m.sheet.cells.copy(), dict(m.formats), dict(m.col_widths), list(m.cond), list(m.merges)) for m in self.models]
+
+    def restore(self, state) -> None:
+        for m, cells, fm, cw, cond, mg in state:
+            m.beginResetModel()
+            m.sheet.cells = cells.copy()
+            m.formats = dict(fm)
+            m.col_widths = dict(cw)
+            m.cond = list(cond)
+            m.merges = list(mg)
+            m.endResetModel()
+            m.sheet.invalidate()
+            m.structure_changed.emit()
+
+    def rename(self, model: "SheetModel", new: str) -> bool:
+        new = new.strip()
+        if not new or any(ch in new for ch in "[]:*?/\\!'") or (new.lower() != model.name.lower() and self.model(new)):
+            return False
+        old = model.name
+        for m in self.models:
+            for k, raw in list(m.sheet.cells.items()):
+                if isinstance(raw, str) and raw.startswith("=") and old in raw:
+                    import re
+                    m.sheet.cells[k] = re.sub(rf"(?<![A-Za-z0-9_.]){re.escape(old)}!", f"{new}!", raw) if " " not in new else \
+                        re.sub(rf"(?<![A-Za-z0-9_.']){re.escape(old)}!", f"'{new}'!", raw)
+        self.engine[new] = self.engine.pop(old)
+        model.name = new
+        model.sheet.name = new
+        model.sheet.invalidate()
+        return True
+
+
+class _Snapshot(QUndoCommand):
+    """Undo step for operations that touch many cells / several sheets at once (insert / delete / merge / ...)."""
+
+    def __init__(self, book: Book, before, after, label: str) -> None:
+        super().__init__(label)
+        self.book, self.before, self.after = book, before, after
+        self._first = True
+
+    def redo(self) -> None:
+        if self._first:
+            self._first = False
+            return
+        self.book.restore(self.after)
+
+    def undo(self) -> None:
+        self.book.restore(self.before)
 
 
 class _SetCells(QUndoCommand):
@@ -66,7 +195,10 @@ class _SetCells(QUndoCommand):
 
     def _apply(self, raw: dict, fmt: dict) -> None:
         for (r, c), v in raw.items():
-            self.m.sheet.set(r, c, v)
+            if v is None or v == "":
+                self.m.sheet.cells.pop((r, c), None)
+            else:
+                self.m.sheet.cells[(r, c)] = v
         for k, f in fmt.items():
             if f is None or f == Fmt():
                 self.m.formats.pop(k, None)
@@ -82,13 +214,23 @@ class _SetCells(QUndoCommand):
 
 
 class SheetModel(QAbstractTableModel):
-    def __init__(self) -> None:
+    structure_changed = Signal()
+
+    def __init__(self, book: Book | None = None, name: str = "Sheet1") -> None:
         super().__init__()
-        self.sheet = Sheet()
+        self.book = book or Book()
+        self.name = name
+        self.sheet = Sheet(name, self.book.engine)
+        self.book.engine[name] = self.sheet
+        self.book.models.append(self)
         self.formats: dict[tuple[int, int], Fmt] = {}
         self.col_widths: dict[int, int] = {}
-        self.undo = QUndoStack(self)
-        self.dark = False
+        self.cond: list[CondRule] = []
+        self.merges: list[tuple[int, int, int, int]] = []
+
+    @property
+    def undo(self) -> QUndoStack:
+        return self.book.undo
 
     # -- model API --------------------------------------------------------------------------------------------
     def rowCount(self, parent=QModelIndex()) -> int:                  # noqa: N802
@@ -108,30 +250,51 @@ class SheetModel(QAbstractTableModel):
     def fmt(self, r: int, c: int) -> Fmt:
         return self.formats.get((r, c), Fmt())
 
+    def cond_style(self, r: int, c: int):
+        if not self.cond:
+            return None
+        v = None
+        for rule in self.cond:
+            if rule.covers(r, c):
+                if v is None:
+                    v = self.sheet.display_value(r, c)
+                if rule.test(v):
+                    return rule
+        return None
+
     def data(self, index, role=Qt.DisplayRole):
         r, c = index.row(), index.column()
         if role in (Qt.DisplayRole, Qt.ToolTipRole):
             raw = self.sheet.raw(r, c)
             if raw is None:
                 return None
-            v = self.sheet.display_value(r, c)
-            return format_value(v, self.fmt(r, c).numfmt)
+            f = self.fmt(r, c)
+            return format_value(self.sheet.display_value(r, c), f.numfmt, f.decimals)
         if role == Qt.EditRole:
             return self.sheet.raw_text(r, c)
         f = self.fmt(r, c)
-        if role == Qt.FontRole and (f.bold or f.italic or f.underline):
+        if role == Qt.FontRole and (f.bold or f.italic or f.underline or f.size):
             font = QFont()
             font.setBold(f.bold)
             font.setItalic(f.italic)
             font.setUnderline(f.underline)
+            if f.size:
+                font.setPointSize(f.size)
             return font
         if role == Qt.ForegroundRole:
+            rule = self.cond_style(r, c)
+            if rule:
+                return QBrush(QColor(rule.fg))
             if f.fg:
                 return QBrush(QColor(f.fg))
             if isinstance(self.sheet.display_value(r, c), ErrorValue):
                 return QBrush(QColor("#d92d20"))
-        if role == Qt.BackgroundRole and f.bg:
-            return QBrush(QColor(f.bg))
+        if role == Qt.BackgroundRole:
+            rule = self.cond_style(r, c)
+            if rule:
+                return QBrush(QColor(rule.bg))
+            if f.bg:
+                return QBrush(QColor(f.bg))
         if role == Qt.TextAlignmentRole:
             if f.align:
                 return int({"left": Qt.AlignLeft, "center": Qt.AlignHCenter, "right": Qt.AlignRight}[f.align] | Qt.AlignVCenter)
@@ -171,23 +334,141 @@ class SheetModel(QAbstractTableModel):
         on = not all(getattr(self.fmt(r, c), attr) for r, c in cells)
         self.apply_format(cells, **{attr: on})
 
+    def set_border(self, bounds: tuple[int, int, int, int], mode: str) -> None:
+        r1, c1, r2, c2 = bounds
+        fm = {}
+        for r in range(r1, r2 + 1):
+            for c in range(c1, c2 + 1):
+                cur = self.fmt(r, c).border
+                if mode == "none":
+                    sides = ""
+                elif mode == "all":
+                    sides = "tblr"
+                elif mode == "outside":
+                    sides = "".join(ch for ch, on in (("t", r == r1), ("b", r == r2), ("l", c == c1), ("r", c == c2)) if on)
+                    sides = "".join(sorted(set(cur) | set(sides)))
+                elif mode == "bottom":
+                    sides = "".join(sorted(set(cur) | ({"b"} if r == r2 else set())))
+                elif mode == "top":
+                    sides = "".join(sorted(set(cur) | ({"t"} if r == r1 else set())))
+                else:
+                    sides = cur
+                fm[(r, c)] = replace(self.fmt(r, c), border=sides)
+        self.undo.push(_SetCells(self, {}, fm, "Borders"))
+
     def refresh(self) -> None:
         self.sheet.invalidate()
-        self.dataChanged.emit(self.index(0, 0), self.index(ROWS - 1, COLS - 1))
+        for m in self.book.models:
+            m.dataChanged.emit(m.index(0, 0), m.index(ROWS - 1, COLS - 1))
 
     def clear(self) -> None:
         self.beginResetModel()
-        self.sheet = Sheet()
+        self.sheet.cells.clear()
+        self.sheet.invalidate()
         self.formats.clear()
         self.col_widths.clear()
-        self.undo.clear()
+        self.cond.clear()
+        self.merges.clear()
         self.endResetModel()
 
-    def sort_column(self, col: int, descending: bool = False, header: bool = False) -> None:
-        rows, _ = self.sheet.extent()
-        cols = self.sheet.extent()[1]
+    # -- structure: insert / delete / merge / conditional formats ---------------------------------------------
+    def _structural(self, label: str, op) -> None:
+        before = self.book.capture()
+        op()
+        after = self.book.capture()
+        for m, *_ in after:
+            m.beginResetModel()
+            m.endResetModel()
+            m.structure_changed.emit()
+        self.sheet.invalidate()
+        self.undo.push(_Snapshot(self.book, before, after, label))
+
+    def insert_rows(self, index: int, count: int = 1) -> None:
+        self._structural("Insert rows", lambda: self._shift(0, index, count))
+
+    def delete_rows(self, index: int, count: int = 1) -> None:
+        self._structural("Delete rows", lambda: self._shift(0, index, -count))
+
+    def insert_cols(self, index: int, count: int = 1) -> None:
+        self._structural("Insert columns", lambda: self._shift(1, index, count))
+
+    def delete_cols(self, index: int, count: int = 1) -> None:
+        self._structural("Delete columns", lambda: self._shift(1, index, -count))
+
+    def _shift(self, axis: int, index: int, count: int) -> None:
+        n = -count
+        self.sheet.shift_axis(axis, index, count)
+
+        def mv(v: int):
+            if count > 0:
+                return v + count if v >= index else v
+            if index <= v < index + n:
+                return None
+            return v - n if v >= index + n else v
+        fm = {}
+        for (r, c), f in self.formats.items():
+            nv = mv((r, c)[axis])
+            if nv is not None:
+                fm[(nv, c) if axis == 0 else (r, nv)] = f
+        self.formats = fm
+        if axis == 1:
+            cw = {}
+            for c, w in self.col_widths.items():
+                nv = mv(c)
+                if nv is not None:
+                    cw[nv] = w
+            self.col_widths = cw
+        merges = []
+        for r1, c1, r2, c2 in self.merges:
+            lo, hi = (r1, r2) if axis == 0 else (c1, c2)
+            if count > 0:
+                nlo, nhi = mv(lo), mv(hi)
+            else:
+                if lo >= index and hi < index + n:
+                    continue
+                nlo = lo if lo < index else (index if lo < index + n else lo - n)
+                nhi = hi if hi < index else (index - 1 if hi < index + n else hi - n)
+            merges.append((nlo, c1, nhi, c2) if axis == 0 else (r1, nlo, r2, nhi))
+        self.merges = [m for m in merges if m[2] > m[0] or m[3] > m[1]]
+        cond = []
+        for rule in self.cond:
+            lo, hi = (rule.r1, rule.r2) if axis == 0 else (rule.c1, rule.c2)
+            if count > 0:
+                nlo, nhi = mv(lo), mv(hi)
+            else:
+                if lo >= index and hi < index + n:
+                    continue
+                nlo = lo if lo < index else (index if lo < index + n else lo - n)
+                nhi = hi if hi < index else (index - 1 if hi < index + n else hi - n)
+            cond.append(replace(rule, r1=nlo, r2=nhi) if axis == 0 else replace(rule, c1=nlo, c2=nhi))
+        self.cond = cond
+
+    def merge(self, bounds: tuple[int, int, int, int], on: bool = True) -> None:
+        r1, c1, r2, c2 = bounds
+
+        def op():
+            self.merges = [m for m in self.merges if not (m[0] <= r2 and r1 <= m[2] and m[1] <= c2 and c1 <= m[3])]
+            if on and (r2 > r1 or c2 > c1):
+                self.merges.append((r1, c1, r2, c2))
+                for r in range(r1, r2 + 1):                    # only the top-left value survives, like Excel
+                    for c in range(c1, c2 + 1):
+                        if (r, c) != (r1, c1):
+                            self.sheet.cells.pop((r, c), None)
+                self.formats[(r1, c1)] = replace(self.fmt(r1, c1), align=self.fmt(r1, c1).align or "center")
+        self._structural("Merge cells" if on else "Unmerge cells", op)
+
+    def add_cond(self, rule: CondRule) -> None:
+        self._structural("Conditional format", lambda: self.cond.append(rule))
+
+    def clear_cond(self) -> None:
+        self._structural("Clear conditional formats", lambda: self.cond.clear())
+
+    def sort_column(self, col: int, descending: bool = False, header: bool = False, bounds=None) -> None:
+        rows, cols = self.sheet.extent()
         start = 1 if header else 0
-        if rows - start < 2:
+        r_lo, r_hi = (start, rows) if bounds is None else (bounds[0], bounds[2] + 1)
+        c_lo, c_hi = (0, cols) if bounds is None else (bounds[1], bounds[3] + 1)
+        if r_hi - r_lo < 2:
             return
 
         def key(r: int):
@@ -197,12 +478,12 @@ class SheetModel(QAbstractTableModel):
             if isinstance(v, (int, float)) and not isinstance(v, bool):
                 return (0, float(v), "")
             return (1, 0, str(v).lower())
-        order = sorted(range(start, rows), key=key, reverse=descending)
+        order = sorted(range(r_lo, r_hi), key=key, reverse=descending)
         if descending:                                              # blanks stay last
             order = sorted(order, key=lambda r: key(r)[0] == 2)
         changes, fm = {}, {}
-        for new_r, old_r in zip(range(start, rows), order):
-            for c in range(cols):
+        for new_r, old_r in zip(range(r_lo, r_hi), order):
+            for c in range(c_lo, c_hi):
                 raw = self.sheet.raw(old_r, c)
                 if isinstance(raw, str) and raw.startswith("="):       # same-row references follow their row
                     raw = shift_formula(raw, new_r - old_r, 0)
@@ -226,3 +507,9 @@ class SheetModel(QAbstractTableModel):
                 if fmts is not None:
                     fm[(r0 + i, c0 + j)] = fmts[i][j]
         self.set_cells(ch, "Paste", fm)
+
+    def used_bounds(self) -> tuple[int, int]:
+        r, c = self.sheet.extent()
+        for (rr, cc) in self.formats:
+            r, c = max(r, rr + 1), max(c, cc + 1)
+        return r, c
