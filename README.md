@@ -3,7 +3,7 @@
 **A small, private office suite for Windows: a word processor, a spreadsheet and a slide editor in one window.**
 Everything runs on your computer. No account, no cloud, no tracking.
 
-By Shadow Creative Studio - Hassan Malik - hassanmalik.net@gmail.com
+By Shadow Creative Studio - hello@thecreativeshadow.com - https://thecreativeshadow.com
 
 ## What it does
 

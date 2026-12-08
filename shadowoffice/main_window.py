@@ -5,8 +5,8 @@ from pathlib import Path
 
 from PySide6.QtCore import QSettings, Qt
 from PySide6.QtGui import QAction, QIcon, QKeySequence, QPixmap
-from PySide6.QtWidgets import (QApplication, QFileDialog, QLabel, QMainWindow, QMessageBox, QTabBar, QTabWidget,
-                               QToolButton)
+from PySide6.QtWidgets import (QApplication, QFileDialog, QHBoxLayout, QLabel, QMainWindow, QMessageBox, QTabBar, QTabWidget,
+                               QToolButton, QWidget)
 
 from . import __version__, branding, printing, recovery, theme
 from .doc_widget import DocWidget
@@ -43,9 +43,7 @@ class MainWindow(QMainWindow):
         self.setCentralWidget(self.tabs)
         self.count_label = QLabel("")
         self.statusBar().addWidget(self.count_label)
-        credit = QLabel(branding.CONTACT_LINE)
-        credit.setStyleSheet("color:#667085;")
-        self.statusBar().addPermanentWidget(credit)
+        self.statusBar().addPermanentWidget(self._credit_widget())
         self._menus()
         self.new_doc()
         from PySide6.QtCore import QTimer
@@ -428,6 +426,24 @@ class MainWindow(QMainWindow):
         w = self.current()
         (w.edit.undo if isinstance(w, DocWidget) else w.undo if isinstance(w, SlidesWidget) else w.book.undo.undo)()
 
+    def _credit_widget(self) -> QWidget:
+        """Footer: Shadow logo, studio, phone, email and a clickable web address."""
+        box = QWidget()
+        row = QHBoxLayout(box)
+        row.setContentsMargins(0, 0, 6, 0)
+        row.setSpacing(6)
+        pm = QPixmap()
+        pm.loadFromData(branding.asset("emblem_dark"))
+        logo = QLabel()
+        logo.setPixmap(pm.scaled(20, 20, Qt.KeepAspectRatio, Qt.SmoothTransformation))
+        row.addWidget(logo)
+        text = QLabel(f'Created by {branding.STUDIO}  \u00b7  {branding.PHONE}  \u00b7  {branding.EMAIL}  \u00b7  '
+                      f'<a href="https://{branding.WEB}" style="color:#2e9bff;text-decoration:none">{branding.WEB}</a>')
+        text.setStyleSheet("color:#667085;")
+        text.setOpenExternalLinks(True)
+        row.addWidget(text)
+        return box
+
     def _redo(self) -> None:
         w = self.current()
         (w.edit.redo if isinstance(w, DocWidget) else w.redo if isinstance(w, SlidesWidget) else w.book.undo.redo)()
@@ -437,6 +453,13 @@ class MainWindow(QMainWindow):
         self.settings.setValue("theme", mode)
 
     def about(self) -> None:
-        QMessageBox.about(self, "About ShadowOffice",
-                          f"<h3>ShadowOffice {__version__}</h3><p>An offline word processor and spreadsheet.<br>"
-                          f"Your files stay on your computer.</p><p>{branding.STUDIO}<br>{branding.CONTACT_LINE}</p>")
+        box = QMessageBox(self)
+        box.setWindowTitle("About ShadowOffice")
+        pm = QPixmap()
+        pm.loadFromData(branding.asset("emblem_dark"))
+        box.setIconPixmap(pm.scaled(72, 72, Qt.KeepAspectRatio, Qt.SmoothTransformation))
+        box.setTextFormat(Qt.RichText)
+        box.setText(f"<h3>ShadowOffice {__version__}</h3><p>Documents, spreadsheets and slides.<br>Your files stay on your computer.</p>"
+                    f"<p>{branding.STUDIO}<br>{branding.PHONE}<br>{branding.EMAIL}<br>"
+                    f'<a href="https://{branding.WEB}">{branding.WEB}</a></p>')
+        box.exec()
